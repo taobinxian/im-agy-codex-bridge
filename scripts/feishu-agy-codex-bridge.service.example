@@ -1,0 +1,22 @@
+# Copy to ~/.config/systemd/user/feishu-agy-codex-bridge.service
+# Replace <REPO_DIR> and <NODE_BIN> with your actual paths, then run:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now feishu-agy-codex-bridge
+
+[Unit]
+Description=Feishu Antigravity x Codex Bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=<REPO_DIR>
+ExecStart=<NODE_BIN> <REPO_DIR>/dist/index.js
+Restart=always
+RestartSec=5
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+StandardOutput=append:<REPO_DIR>/data/logs/bridge.out.log
+StandardError=append:<REPO_DIR>/data/logs/bridge.err.log
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,756 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { AppConfig, BotId } from './config.js';
+import type {
+  IncomingMessage,
+  MarkdownCardOptions,
+  SendLocalFileResult,
+  SendMarkdownCardOptions,
+} from './feishu/bot-client.js';
+import {
+  chunkMessage,
+  extractFileDirectives,
+  extractPeerMentions,
+  formatFeishuCardAtMentions,
+  parseSlashCommand,
+  type AtReplacement,
+  type PeerTarget,
+} from './mentions.js';
+import { AgyRunner, type AgyRunInput, type AgyRunResult } from './runners/agy-runner.js';
+import { buildCodexSessionName, CodexRunner, type CodexRunInput, type CodexRunResult } from './runners/codex-runner.js';
+import type { RunnerProgress } from './runners/process-utils.js';
+import { listCodexProjectRoots, StateStore } from './state.js';
+
+export interface BotMessenger {
+  readonly id: BotId;
+  readonly openId?: string;
+  readonly displayName: string;
+  sendText(chatId: string, text: string, replyToMessageId?: string): Promise<string[]>;
+  sendMarkdownCard(
+    chatId: string,
+    markdown: string,
+    opts?: SendMarkdownCardOptions,
+  ): Promise<string[]>;
+  updateMarkdownCard(
+    messageId: string,
+    markdown: string,
+    opts?: MarkdownCardOptions,
+  ): Promise<void>;
+  sendLocalFile(
+    chatId: string,
+    rawPath: string,
+    replyToMessageId?: string,
+  ): Promise<SendLocalFileResult>;
+  addReaction(messageId: string, emojiType?: string): Promise<string | undefined>;
+  removeReaction(messageId: string, reactionId: string | undefined): Promise<void>;
+}
+
+export interface AgyRunnerLike {
+  run(input: AgyRunInput): Promise<AgyRunResult>;
+}
+
+export interface CodexRunnerLike {
+  run(input: CodexRunInput): Promise<CodexRunResult>;
+  closeSession(cwd: string, sessionName: string): Promise<void>;
+}
+
+export interface OrchestratorDeps {
+  config: AppConfig;
+  stateStore: StateStore;
+  agyBot: BotMessenger;
+  codexBot: BotMessenger;
+  agyRunner?: AgyRunnerLike;
+  codexRunner?: CodexRunnerLike;
+  listProjects?: () => Promise<string[]>;
+  dedupTtlMs?: number;
+  progressPatchIntervalMs?: number;
+}
+
+const DEFAULT_DEDUP_TTL_MS = 10 * 60 * 1000;
+const DEFAULT_PROGRESS_PATCH_INTERVAL_MS = 1500;
+const MAX_STREAM_PREVIEW_CHARS = 6000;
+
+export class Orchestrator {
+  private readonly config: AppConfig;
+  private readonly stateStore: StateStore;
+  private readonly bots: Record<BotId, BotMessenger>;
+  private readonly agyRunner: AgyRunnerLike;
+  private readonly codexRunner: CodexRunnerLike;
+  private readonly listProjects: () => Promise<string[]>;
+  private readonly dedupTtlMs: number;
+  private readonly progressPatchIntervalMs: number;
+
+  private readonly seenMessageIds = new Map<string, number>();
+  private readonly queues = new Map<string, Promise<void>>();
+  private readonly pendingCounts = new Map<string, number>();
+  private readonly activeControllers = new Map<string, AbortController>();
+
+  constructor(deps: OrchestratorDeps) {
+    this.config = deps.config;
+    this.stateStore = deps.stateStore;
+    this.bots = {
+      agy: deps.agyBot,
+      codex: deps.codexBot,
+    };
+    this.agyRunner = deps.agyRunner ?? new AgyRunner(deps.config);
+    this.codexRunner = deps.codexRunner ?? new CodexRunner(deps.config);
+    this.listProjects = deps.listProjects ?? listCodexProjectRoots;
+    this.dedupTtlMs = deps.dedupTtlMs ?? DEFAULT_DEDUP_TTL_MS;
+    this.progressPatchIntervalMs =
+      deps.progressPatchIntervalMs ?? DEFAULT_PROGRESS_PATCH_INTERVAL_MS;
+  }
+
+  getSessionKey(msg: Pick<IncomingMessage, 'chatId' | 'rootId' | 'threadId'>): string {
+    if (this.config.sessionScope === 'thread') {
+      const thread = msg.threadId || msg.rootId;
+      if (thread) {
+        return `${msg.chatId}::${thread}`;
+      }
+    }
+    return msg.chatId;
+  }
+
+  private markAndCheckDuplicate(key: string): boolean {
+    const now = Date.now();
+    for (const [id, expiresAt] of this.seenMessageIds.entries()) {
+      if (expiresAt <= now) {
+        this.seenMessageIds.delete(id);
+      }
+    }
+    const existing = this.seenMessageIds.get(key);
+    if (existing && existing > now) {
+      return true;
+    }
+    this.seenMessageIds.set(key, now + this.dedupTtlMs);
+    return false;
+  }
+
+  private markSentMessageIds(ids: string[]): void {
+    const expiresAt = Date.now() + this.dedupTtlMs;
+    for (const id of ids) {
+      if (id) {
+        this.seenMessageIds.set(`msg:${id}`, expiresAt);
+      }
+    }
+  }
+
+  private isAllowed(msg: IncomingMessage): boolean {
+    if (this.config.allowedChatIds.size > 0 && !this.config.allowedChatIds.has(msg.chatId)) {
+      return false;
+    }
+    if (msg.senderType === 'user' && this.config.allowedUserUnionIds.size > 0) {
+      if (!msg.senderUnionId || !this.config.allowedUserUnionIds.has(msg.senderUnionId)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private getPeerNames(botId: BotId): string[] {
+    const bot = this.bots[botId];
+    const configuredName = botId === 'agy' ? this.config.agyBot.name : this.config.codexBot.name;
+    const aliases = botId === 'agy' ? ['Antigravity', 'agy'] : ['Codex', 'codex'];
+    return [...new Set([configuredName, bot.displayName, ...aliases].filter(Boolean))];
+  }
+
+  private getAtReplacements(): AtReplacement[] {
+    const items: AtReplacement[] = [];
+    if (this.bots.agy.openId) {
+      items.push({
+        names: this.getPeerNames('agy'),
+        openId: this.bots.agy.openId,
+        displayName: this.bots.agy.displayName,
+      });
+    }
+    if (this.bots.codex.openId) {
+      items.push({
+        names: this.getPeerNames('codex'),
+        openId: this.bots.codex.openId,
+        displayName: this.bots.codex.displayName,
+      });
+    }
+    return items;
+  }
+
+  async handleIncomingMessage(msg: IncomingMessage): Promise<void> {
+    if (!this.isAllowed(msg)) {
+      return;
+    }
+
+    if (msg.senderType !== 'user') {
+      return;
+    }
+
+    if (
+      msg.senderOpenId &&
+      (msg.senderOpenId === this.bots.agy.openId || msg.senderOpenId === this.bots.codex.openId)
+    ) {
+      return;
+    }
+
+    if (!msg.text) {
+      return;
+    }
+
+    const sessionKey = this.getSessionKey(msg);
+
+    // Handle slash commands once across both bots via shared message_id dedup.
+    const slash = parseSlashCommand(msg.text);
+    if (slash) {
+      if (this.markAndCheckDuplicate(`slash:${msg.messageId}`)) {
+        return;
+      }
+      await this.handleSlashCommand(msg, sessionKey, slash);
+      return;
+    }
+
+    if (this.markAndCheckDuplicate(`msg:${msg.messageId}:${msg.botId}`)) {
+      return;
+    }
+
+    if (msg.chatType === 'group' && !msg.mentionedSelf) {
+      if (!this.markAndCheckDuplicate(`ctx:${msg.messageId}`)) {
+        await this.stateStore.appendMessage(sessionKey, {
+          senderName: msg.senderUnionId ? `用户(${msg.senderUnionId.slice(-6)})` : '用户',
+          senderRole: 'user',
+          text: msg.text,
+          timestamp: new Date().toISOString(),
+        });
+      }
+      return;
+    }
+
+    if (!this.markAndCheckDuplicate(`ctx:${msg.messageId}`)) {
+      await this.stateStore.appendMessage(sessionKey, {
+        senderName: '用户',
+        senderRole: 'user',
+        text: msg.text,
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    this.enqueueBotTurn({
+      targetBot: msg.botId,
+      sessionKey,
+      chatId: msg.chatId,
+      chatType: msg.chatType,
+      prompt: msg.text,
+      senderName: '用户',
+      senderRole: 'user',
+      replyToMessageId: msg.messageId,
+      hopCount: 0,
+    });
+  }
+
+  private async handleSlashCommand(
+    msg: IncomingMessage,
+    sessionKey: string,
+    command: NonNullable<ReturnType<typeof parseSlashCommand>>,
+  ): Promise<void> {
+    const responder = this.bots.agy;
+    const session = this.stateStore.getSession(sessionKey);
+
+    switch (command.kind) {
+      case 'help': {
+        const text = [
+          `**双机器人协作指令**`,
+          `- \`@${this.bots.agy.displayName} <任务>\`：让 Antigravity 规划与执行，需要编码时它会在群里 \`@${this.bots.codex.displayName}\` 接力派发`,
+          `- \`@${this.bots.codex.displayName} <任务>\`：直接让 Codex 在当前目录执行编程/分析任务`,
+          `- \`/status\`：查看当前群工作目录、会话 ID 与运行状态`,
+          `- \`/projects\`：列出 ChatGPT.app / Codex 已注册项目目录`,
+          `- \`/cwd <目录或编号>\`：切换当前群的工作目录`,
+          `- \`/reset\`：重置当前群的 Antigravity 与 Codex 会话上下文`,
+          `- \`/stop\`：立即中断当前群正在执行的任务`,
+        ].join('\n');
+        const sent = await responder.sendMarkdownCard(msg.chatId, text, {
+          replyToMessageId: msg.messageId,
+          title: '🤖 协助指南',
+          template: 'blue',
+        });
+        this.markSentMessageIds(sent);
+        return;
+      }
+
+      case 'status': {
+        const codexName = buildCodexSessionName(sessionKey, session.cwd, session.codexSessionEpoch);
+        const agyActive = this.activeControllers.has(`agy:${sessionKey}`);
+        const codexActive = this.activeControllers.has(`codex:${sessionKey}`);
+        const agyPending = this.pendingCounts.get(`agy:${sessionKey}`) ?? 0;
+        const codexPending = this.pendingCounts.get(`codex:${sessionKey}`) ?? 0;
+        const codexModelLabel = `${this.config.codexModel ?? 'default'}[${this.config.codexReasoningEffort ?? 'default'}]`;
+        const text = [
+          `- **工作目录 (cwd)**：\`${session.cwd}\``,
+          `- **会话粒度**：\`${this.config.sessionScope}\` (\`${sessionKey}\`)`,
+          `- **${this.bots.agy.displayName}**：${agyActive ? '🟢 运行中' : '⚪ 空闲'}（排队 ${agyPending}） | model: \`${this.config.agyModel ?? 'default'}\` | conversation: \`${session.agyConversationId ?? '未开始'}\``,
+          `- **${this.bots.codex.displayName}**：${codexActive ? '🟢 运行中' : '⚪ 空闲'}（排队 ${codexPending}） | model: \`${codexModelLabel}\` | session: \`${codexName}\``,
+          `- **机器人接力上限**：${this.config.maxBotHops} 轮`,
+        ].join('\n');
+        const sent = await responder.sendMarkdownCard(msg.chatId, text, {
+          replyToMessageId: msg.messageId,
+          title: '📊 当前协作状态',
+          template: 'wathet',
+        });
+        this.markSentMessageIds(sent);
+        return;
+      }
+
+      case 'projects': {
+        const roots = await this.listProjects();
+        if (roots.length === 0) {
+          const sent = await responder.sendMarkdownCard(
+            msg.chatId,
+            `未在 \`~/.codex/state_5.sqlite\` 找到已注册项目；你也可以直接用 \`/cwd /绝对路径\` 切换目录。`,
+            { replyToMessageId: msg.messageId, title: '📁 已注册项目', template: 'grey' },
+          );
+          this.markSentMessageIds(sent);
+          return;
+        }
+        const list = roots
+          .map((p, i) => `${i + 1}. \`${p}\`${p === session.cwd ? ' **(当前)**' : ''}`)
+          .join('\n');
+        const sent = await responder.sendMarkdownCard(
+          msg.chatId,
+          `发送 \`/cwd 编号\` 或 \`/cwd 路径\` 切换：\n\n${list}`,
+          { replyToMessageId: msg.messageId, title: '📁 已注册项目目录', template: 'blue' },
+        );
+        this.markSentMessageIds(sent);
+        return;
+      }
+
+      case 'cwd': {
+        if (!command.arg) {
+          const sent = await responder.sendMarkdownCard(
+            msg.chatId,
+            `当前工作目录：\`${session.cwd}\`\n\n用法：\`/cwd /绝对路径\` 或先发 \`/projects\` 再发 \`/cwd 编号\``,
+            { replyToMessageId: msg.messageId },
+          );
+          this.markSentMessageIds(sent);
+          return;
+        }
+
+        let targetPath = command.arg;
+        if (/^\d+$/.test(command.arg)) {
+          const idx = Number.parseInt(command.arg, 10) - 1;
+          const roots = await this.listProjects();
+          if (idx < 0 || idx >= roots.length) {
+            const sent = await responder.sendMarkdownCard(
+              msg.chatId,
+              `编号 ${command.arg} 超出范围（共 ${roots.length} 个项目）。请发 \`/projects\` 查看。`,
+              { replyToMessageId: msg.messageId, template: 'orange' },
+            );
+            this.markSentMessageIds(sent);
+            return;
+          }
+          targetPath = roots[idx];
+        } else if (targetPath.startsWith('~/')) {
+          targetPath = path.join(process.env.HOME || '', targetPath.slice(2));
+        }
+
+        const resolved = path.resolve(targetPath);
+        if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+          const sent = await responder.sendMarkdownCard(
+            msg.chatId,
+            `目录不存在或不可访问：\`${resolved}\``,
+            { replyToMessageId: msg.messageId, template: 'red' },
+          );
+          this.markSentMessageIds(sent);
+          return;
+        }
+
+        const prevCwd = session.cwd;
+        const prevCodexSession = buildCodexSessionName(sessionKey, prevCwd, session.codexSessionEpoch);
+        await this.codexRunner.closeSession(prevCwd, prevCodexSession);
+        await this.stateStore.setCwd(sessionKey, resolved);
+
+        const sent = await responder.sendMarkdownCard(
+          msg.chatId,
+          `✅ 已将工作目录切换为：\`${resolved}\`（Codex 将在该目录下新建会话）`,
+          { replyToMessageId: msg.messageId, template: 'green' },
+        );
+        this.markSentMessageIds(sent);
+        return;
+      }
+
+      case 'reset': {
+        const prevCodexSession = buildCodexSessionName(
+          sessionKey,
+          session.cwd,
+          session.codexSessionEpoch,
+        );
+        await this.codexRunner.closeSession(session.cwd, prevCodexSession);
+        await this.stateStore.resetSession(sessionKey);
+        const sent = await responder.sendMarkdownCard(
+          msg.chatId,
+          `🔄 已重置当前会话的 Antigravity 与 Codex 上下文（工作目录保持为 \`${session.cwd}\`）。`,
+          { replyToMessageId: msg.messageId },
+        );
+        this.markSentMessageIds(sent);
+        return;
+      }
+
+      case 'stop': {
+        let stoppedCount = 0;
+        for (const botId of ['agy', 'codex'] as const) {
+          const activeKey = `${botId}:${sessionKey}`;
+          const ctrl = this.activeControllers.get(activeKey);
+          if (ctrl) {
+            ctrl.abort();
+            stoppedCount += 1;
+          }
+        }
+        const sent = await responder.sendMarkdownCard(
+          msg.chatId,
+          stoppedCount > 0
+            ? `⏹️ 已发送中断信号（共停止 ${stoppedCount} 个运行中的任务）。`
+            : `当前群没有正在运行的任务。`,
+          { replyToMessageId: msg.messageId },
+        );
+        this.markSentMessageIds(sent);
+        return;
+      }
+    }
+  }
+
+  private enqueueBotTurn(params: {
+    targetBot: BotId;
+    sessionKey: string;
+    chatId: string;
+    chatType: 'p2p' | 'group';
+    prompt: string;
+    senderName: string;
+    senderRole: 'user' | BotId;
+    replyToMessageId?: string;
+    hopCount: number;
+  }): void {
+    const queueKey = `${params.targetBot}:${params.sessionKey}`;
+    const ahead = this.pendingCounts.get(queueKey) ?? 0;
+    this.pendingCounts.set(queueKey, ahead + 1);
+
+    if (ahead > 0) {
+      const bot = this.bots[params.targetBot];
+      void bot
+        .sendMarkdownCard(
+          params.chatId,
+          `⏳ 已收到，前面有 **${ahead}** 个任务执行中，已为你排队（发送 \`/stop\` 可中断当前任务）。`,
+          { replyToMessageId: params.replyToMessageId, template: 'grey' },
+        )
+        .then((ids) => this.markSentMessageIds(ids))
+        .catch(() => undefined);
+    }
+
+    const prev = this.queues.get(queueKey) ?? Promise.resolve();
+    const next = prev
+      .then(() => this.executeBotTurn(params))
+      .catch((err) => {
+        console.error(`[Orchestrator] Queue error for ${queueKey}:`, err);
+      });
+    this.queues.set(queueKey, next);
+  }
+
+  private async executeBotTurn(params: {
+    targetBot: BotId;
+    sessionKey: string;
+    chatId: string;
+    chatType: 'p2p' | 'group';
+    prompt: string;
+    senderName: string;
+    senderRole: 'user' | BotId;
+    replyToMessageId?: string;
+    hopCount: number;
+  }): Promise<void> {
+    const bot = this.bots[params.targetBot];
+    const peerBotId: BotId = params.targetBot === 'agy' ? 'codex' : 'agy';
+    const activeKey = `${params.targetBot}:${params.sessionKey}`;
+    const controller = new AbortController();
+    this.activeControllers.set(activeKey, controller);
+
+    const session = this.stateStore.getSession(params.sessionKey);
+    const cwdLabel = path.basename(session.cwd) || session.cwd;
+    const startedAt = Date.now();
+
+    const reactionId = params.replyToMessageId
+      ? await bot.addReaction(params.replyToMessageId, 'OnIt')
+      : undefined;
+
+    let progressMsgId: string | undefined;
+    try {
+      const initIds = await bot.sendMarkdownCard(
+        params.chatId,
+        `⏳ 正在思考与准备执行...`,
+        {
+          replyToMessageId: params.replyToMessageId,
+          footer: `⏱️ 已耗时 0s · cwd: \`${cwdLabel}\` · 发送 \`/stop\` 可中断`,
+          template: 'wathet',
+        },
+      );
+      this.markSentMessageIds(initIds);
+      progressMsgId = initIds[0];
+    } catch (err) {
+      console.warn(`[Orchestrator] Failed to send initial progress card:`, err);
+    }
+
+    const toolEvents: string[] = [];
+    let statusLine = '';
+    let partialText = '';
+    let finished = false;
+    let lastPatchAt = 0;
+    let patchPending = false;
+    let inFlightPatch: Promise<void> = Promise.resolve();
+
+    const renderLiveBody = (): string => {
+      const parts: string[] = [];
+      if (statusLine) {
+        parts.push(`> ${statusLine}`);
+      }
+      if (toolEvents.length > 0) {
+        const recentTools = toolEvents
+          .slice(-4)
+          .map((t) => `- 🔧 \`${t}\``)
+          .join('\n');
+        parts.push(`**执行步骤**\n${recentTools}`);
+      }
+      if (partialText.trim()) {
+        const cleanPartial = partialText.trim();
+        const preview =
+          cleanPartial.length > MAX_STREAM_PREVIEW_CHARS
+            ? `...(前文已省略)...\n${cleanPartial.slice(-MAX_STREAM_PREVIEW_CHARS)}`
+            : cleanPartial;
+        parts.push(`${preview} ▌`);
+      } else if (parts.length === 0) {
+        parts.push(`⏳ 正在思考与分析任务...`);
+      }
+      return parts.join('\n\n');
+    };
+
+    const flushProgressPatch = () => {
+      if (finished || !progressMsgId) return;
+      const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+      const body = renderLiveBody();
+      const footer = `⏱️ 已耗时 ${elapsedSec}s · cwd: \`${cwdLabel}\` · 发送 \`/stop\` 可中断`;
+      lastPatchAt = Date.now();
+      patchPending = false;
+      const targetId = progressMsgId;
+      inFlightPatch = inFlightPatch
+        .then(() => {
+          if (finished) return;
+          return bot.updateMarkdownCard(targetId, body, { footer, template: 'wathet' });
+        })
+        .catch(() => undefined);
+    };
+
+    const scheduleProgressPatch = (immediate = false) => {
+      if (finished || !progressMsgId) return;
+      const now = Date.now();
+      if (immediate || now - lastPatchAt >= this.progressPatchIntervalMs) {
+        flushProgressPatch();
+      } else {
+        patchPending = true;
+      }
+    };
+
+    const heartbeat = setInterval(() => {
+      if (finished) return;
+      if (patchPending || Date.now() - lastPatchAt >= 9500) {
+        flushProgressPatch();
+      }
+    }, Math.min(this.progressPatchIntervalMs, 1000));
+    heartbeat.unref();
+
+    const onProgress = (update: RunnerProgress) => {
+      if (finished) return;
+      let changed = false;
+      if (update.statusLine && update.statusLine !== statusLine) {
+        statusLine = update.statusLine;
+        changed = true;
+      }
+      if (update.toolEvent) {
+        if (toolEvents[toolEvents.length - 1] !== update.toolEvent) {
+          toolEvents.push(update.toolEvent);
+          if (toolEvents.length > 8) toolEvents.shift();
+          changed = true;
+        }
+      }
+      if (typeof update.partialText === 'string' && update.partialText !== partialText) {
+        partialText = update.partialText;
+        changed = true;
+      }
+      if (changed) {
+        scheduleProgressPatch(false);
+      }
+    };
+
+    try {
+      let rawReply = '';
+
+      if (params.targetBot === 'agy') {
+        const res = await this.agyRunner.run({
+          cwd: session.cwd,
+          prompt: params.prompt,
+          senderName: params.senderName,
+          senderRole: params.senderRole === 'codex' ? 'codex' : 'user',
+          chatType: params.chatType,
+          conversationId: session.agyConversationId,
+          recentMessages: session.recentMessages,
+          signal: controller.signal,
+          onProgress,
+        });
+        rawReply = res.replyText;
+        if (res.conversationId && res.conversationId !== session.agyConversationId) {
+          await this.stateStore.setAgyConversationId(params.sessionKey, res.conversationId);
+        }
+      } else {
+        const res = await this.codexRunner.run({
+          sessionKey: params.sessionKey,
+          cwd: session.cwd,
+          epoch: session.codexSessionEpoch,
+          prompt: params.prompt,
+          senderName: params.senderName,
+          senderRole: params.senderRole === 'agy' ? 'agy' : 'user',
+          chatType: params.chatType,
+          recentMessages: session.recentMessages,
+          signal: controller.signal,
+          onProgress,
+        });
+        rawReply = res.replyText;
+      }
+
+      finished = true;
+      clearInterval(heartbeat);
+      await inFlightPatch;
+
+      const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+      const { files: fileDirectives, cleanedText: textWithoutFiles } = extractFileDirectives(rawReply);
+
+      const peerTarget: PeerTarget = {
+        id: peerBotId,
+        names: this.getPeerNames(peerBotId),
+      };
+      const peerMention = extractPeerMentions(textWithoutFiles, [peerTarget]);
+
+      const displayMarkdown =
+        textWithoutFiles || (fileDirectives.length > 0 ? '📎 已生成附件，见下方文件：' : '（已完成）');
+      const formattedMarkdown = formatFeishuCardAtMentions(displayMarkdown, this.getAtReplacements());
+      const chunks = chunkMessage(formattedMarkdown, 9000);
+      const footer = `✅ 完成 · 耗时 ${elapsedSec}s · cwd: \`${cwdLabel}\``;
+
+      const sentIds: string[] = [];
+      if (progressMsgId && chunks.length > 0) {
+        await bot.updateMarkdownCard(progressMsgId, chunks[0], {
+          footer: chunks.length === 1 ? footer : undefined,
+          template: 'blue',
+        });
+        sentIds.push(progressMsgId);
+        for (let i = 1; i < chunks.length; i += 1) {
+          const extraIds = await bot.sendMarkdownCard(params.chatId, chunks[i], {
+            footer: i === chunks.length - 1 ? footer : undefined,
+            template: 'blue',
+          });
+          sentIds.push(...extraIds);
+        }
+      } else {
+        const newIds = await bot.sendMarkdownCard(params.chatId, formattedMarkdown, {
+          replyToMessageId: params.replyToMessageId,
+          footer,
+          template: 'blue',
+        });
+        sentIds.push(...newIds);
+      }
+      this.markSentMessageIds(sentIds);
+
+      for (const fileItem of fileDirectives) {
+        const uploadRes = await bot.sendLocalFile(
+          params.chatId,
+          fileItem.path,
+          sentIds[0] ?? params.replyToMessageId,
+        );
+        if (uploadRes.ok && uploadRes.messageId) {
+          this.markSentMessageIds([uploadRes.messageId]);
+        } else if (!uploadRes.ok) {
+          const warnIds = await bot.sendMarkdownCard(
+            params.chatId,
+            `⚠️ 附件发送失败（\`${path.basename(fileItem.path)}\`）：${uploadRes.error ?? '未知错误'}`,
+            {
+              replyToMessageId: sentIds[0] ?? params.replyToMessageId,
+              template: 'orange',
+            },
+          );
+          this.markSentMessageIds(warnIds);
+        }
+      }
+
+      await this.stateStore.appendMessage(params.sessionKey, {
+        senderName: bot.displayName,
+        senderRole: params.targetBot,
+        text: rawReply,
+        timestamp: new Date().toISOString(),
+      });
+
+      if (params.chatType === 'group' && peerMention.targets.includes(peerBotId)) {
+        const nextHop = params.hopCount + 1;
+        if (nextHop > this.config.maxBotHops) {
+          const stopIds = await bot.sendMarkdownCard(
+            params.chatId,
+            `⚠️ 已达到机器人自动接力上限（${this.config.maxBotHops} 轮），已暂停继续互相 @，请由你确认下一步指令。`,
+            {
+              replyToMessageId: sentIds[sentIds.length - 1],
+              template: 'orange',
+            },
+          );
+          this.markSentMessageIds(stopIds);
+          return;
+        }
+
+        const relayTask = peerMention.cleanedText || textWithoutFiles || rawReply;
+        this.enqueueBotTurn({
+          targetBot: peerBotId,
+          sessionKey: params.sessionKey,
+          chatId: params.chatId,
+          chatType: params.chatType,
+          prompt: relayTask,
+          senderName: bot.displayName,
+          senderRole: params.targetBot,
+          replyToMessageId: sentIds[sentIds.length - 1] ?? params.replyToMessageId,
+          hopCount: nextHop,
+        });
+      }
+    } catch (err) {
+      finished = true;
+      clearInterval(heartbeat);
+      await inFlightPatch;
+
+      const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+      const msgText = err instanceof Error ? err.message : String(err);
+      const errCardText = `❌ **${bot.displayName} 执行出错**：\n\n\`\`\`text\n${msgText}\n\`\`\``;
+      const errFooter = `❌ 失败 · 耗时 ${elapsedSec}s`;
+
+      if (progressMsgId) {
+        await bot.updateMarkdownCard(progressMsgId, errCardText, {
+          footer: errFooter,
+          template: 'red',
+        });
+      } else {
+        const sentIds = await bot.sendMarkdownCard(params.chatId, errCardText, {
+          replyToMessageId: params.replyToMessageId,
+          footer: errFooter,
+          template: 'red',
+        });
+        this.markSentMessageIds(sentIds);
+      }
+    } finally {
+      finished = true;
+      clearInterval(heartbeat);
+      const remaining = Math.max(0, (this.pendingCounts.get(activeKey) ?? 1) - 1);
+      if (remaining === 0) {
+        this.pendingCounts.delete(activeKey);
+      } else {
+        this.pendingCounts.set(activeKey, remaining);
+      }
+      if (this.activeControllers.get(activeKey) === controller) {
+        this.activeControllers.delete(activeKey);
+      }
+      if (params.replyToMessageId && reactionId) {
+        await bot.removeReaction(params.replyToMessageId, reactionId);
+      }
+    }
+  }
+}

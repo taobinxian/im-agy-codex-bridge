@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="bg-grad" x1="26" y1="26" x2="230" y2="230" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A" />
+      <stop offset="100%" stop-color="#1E293B" />
+    </linearGradient>
+    <linearGradient id="left-node" x1="48" y1="88" x2="108" y2="168" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+    <linearGradient id="right-node" x1="148" y1="88" x2="208" y2="168" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2DD4BF" />
+      <stop offset="100%" stop-color="#0D9488" />
+    </linearGradient>
+    <linearGradient id="bridge-arc" x1="78" y1="70" x2="178" y2="186" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="50%" stop-color="#818CF8" />
+      <stop offset="100%" stop-color="#2DD4BF" />
+    </linearGradient>
+  </defs>
+
+  <!-- ~10% outer transparent margin: inner card occupies 26..230 -->
+  <rect x="26" y="26" width="204" height="204" rx="46" fill="url(#bg-grad)" stroke="#475569" stroke-width="3" />
+
+  <!-- Bidirectional relay arcs -->
+  <path d="M88 94 C112 62, 144 62, 168 94" stroke="url(#bridge-arc)" stroke-width="7" stroke-linecap="round" />
+  <path d="M161 81 L170 96 L154 96" stroke="#2DD4BF" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" />
+
+  <path d="M168 162 C144 194, 112 194, 88 162" stroke="url(#bridge-arc)" stroke-width="7" stroke-linecap="round" />
+  <path d="M95 175 L86 160 L102 160" stroke="#60A5FA" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" />
+
+  <!-- Center link bar -->
+  <line x1="104" y1="128" x2="152" y2="128" stroke="#E2E8F0" stroke-width="4" stroke-dasharray="6 6" stroke-linecap="round" />
+
+  <!-- Left Agent Node (Antigravity) -->
+  <rect x="52" y="96" width="56" height="64" rx="16" fill="url(#left-node)" stroke="#BAE6FD" stroke-width="2.5" />
+  <path d="M80 113 L92 141 H84.5 L80 130.5 L75.5 141 H68 L80 113 Z" fill="#FFFFFF" />
+
+  <!-- Right Agent Node (Codex) -->
+  <rect x="148" y="96" width="56" height="64" rx="16" fill="url(#right-node)" stroke="#99F6E4" stroke-width="2.5" />
+  <path d="M185 117.5 C182 114.5, 178 113.5, 174 114.5 C168 116, 165 121.5, 165 128 C165 134.5, 168 140, 174 141.5 C178 142.5, 182 141.5, 185 138.5" stroke="#FFFFFF" stroke-width="5.5" stroke-linecap="round" />
+</svg>

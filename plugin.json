@@ -1,0 +1,18 @@
+{
+  "name": "feishu-agy-codex-bridge",
+  "displayName": "Feishu Antigravity × Codex Bridge",
+  "version": "1.0.0",
+  "description": "Dual-bot Feishu/Lark WebSocket bridge connecting local Antigravity (agy) and OpenAI Codex (acpx) with Card 2.0 streaming, local file delivery, and controlled bot-to-bot relay.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "taobinxian",
+    "url": "https://github.com/taobinxian"
+  },
+  "homepage": "https://github.com/taobinxian/feishu-agy-codex-bridge",
+  "repository": "https://github.com/taobinxian/feishu-agy-codex-bridge",
+  "suggestedPrompts": [
+    "Set up and verify the Feishu dual-bot bridge from this repository",
+    "Create the Feishu collaboration group and configure launchd background service",
+    "Check bridge logs and troubleshoot Feishu WebSocket or bot relay issues"
+  ]
+}

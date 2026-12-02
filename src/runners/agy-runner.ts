@@ -1,0 +1,338 @@
+import path from 'node:path';
+import type { AppConfig } from '../config.js';
+import type { RecentMessage } from '../state.js';
+import { runChildProcess, type RunnerProgress } from './process-utils.js';
+
+export interface AgyRunInput {
+  cwd: string;
+  prompt: string;
+  senderName: string;
+  senderRole: 'user' | 'codex';
+  chatType?: 'p2p' | 'group';
+  conversationId?: string;
+  recentMessages: RecentMessage[];
+  signal?: AbortSignal;
+  onProgress?: (update: RunnerProgress) => void;
+}
+
+export interface AgyRunResult {
+  replyText: string;
+  conversationId?: string;
+}
+
+interface AgyStreamEvent {
+  event?: string;
+  conversation_id?: string;
+  step_update?: {
+    conversation_id?: string;
+    step_index?: number;
+    state?: string;
+    step_type?: string;
+    tool_name?: string;
+    tool_info?: {
+      name?: string;
+      parameters?: Record<string, unknown>;
+    };
+    text_delta?: string;
+  };
+  result?: {
+    conversation_id?: string;
+    status?: string;
+    response?: string;
+    error?: string;
+    message?: string;
+  };
+  status?: string;
+  response?: string;
+  error?: string;
+  message?: string;
+}
+
+function summarizeToolCall(toolName: string, params?: Record<string, unknown>): string {
+  if (!params) return toolName;
+  const rawHint =
+    (typeof params.CommandLine === 'string' && params.CommandLine) ||
+    (typeof params.Path === 'string' && path.basename(params.Path)) ||
+    (typeof params.TargetFile === 'string' && path.basename(params.TargetFile)) ||
+    (typeof params.DirectoryPath === 'string' && params.DirectoryPath) ||
+    (typeof params.query === 'string' && params.query) ||
+    (typeof params.toolSummary === 'string' && params.toolSummary) ||
+    '';
+
+  if (!rawHint) return toolName;
+  const compact = rawHint.replace(/\s+/g, ' ').trim();
+  const short = compact.length > 48 ? `${compact.slice(0, 45)}...` : compact;
+  return `${toolName} (${short})`;
+}
+
+export function buildAgyPrompt(input: AgyRunInput, config: AppConfig): string {
+  const codexName = config.codexBot.name;
+  const isDm = input.chatType === 'p2p';
+  const recentBlock =
+    input.recentMessages.length > 0
+      ? input.recentMessages
+          .slice(-8)
+          .map((m) => `- [${m.senderName}]: ${m.text.replace(/\s+/g, ' ').slice(0, 280)}`)
+          .join('\n')
+      : '(暂无历史消息)';
+
+  const collaborationSection = isDm
+    ? [
+        `[会话说明]`,
+        `当前为飞书单聊窗口，@${codexName} 不在此单聊中；请直接独立完成并回复用户，不要在回复中通过 @${codexName} 派发群内接力任务。`,
+      ]
+    : [
+        `[协作规范]`,
+        `1. 如果需要把编码、修 Bug、跑测试或提 MR/PR 等任务交给群里的 Codex，请在你的回复中明确写出 "@${codexName} <清晰的任务目标、相关文件/验收标准>"，桥接器会自动转换成飞书真 @ 并唤醒 Codex 在群里执行和回报。`,
+        `2. 除非你确实要立即触发 Codex 执行，否则不要在回复中随口写出 "@${codexName}"（若只是提及名词请写“Codex”而不要加 @）。`,
+        `3. 当在群里与用户协作时，优先通过 @${codexName} 在飞书群中公开派发任务，让用户能实时看到协同过程，而不是私下静默调用 acpx。`,
+      ];
+
+  return [
+    isDm ? `[飞书单聊上下文]` : `[飞书协作群上下文]`,
+    `你的身份: ${config.agyBot.name} (Antigravity 协调者与主助手)`,
+    ...(isDm ? [] : [`同群协作者: @${codexName} (OpenAI Codex 编程执行体，也可由你通过 @${codexName} 派发代码/工程任务)`]),
+    `当前工作目录 (cwd): ${input.cwd}`,
+    ``,
+    `[飞书消息展示与发文件能力]`,
+    `1. 你的回复会以飞书卡片 Markdown (Card 2.0) 渲染，支持标题、加粗、列表、表格、代码块和链接，请直接使用标准 Markdown。`,
+    `2. 如果用户要查看本地文件或图片（例如 .html、.md、.pdf、.png 等），请在回复中单独一行输出指令 \`[SEND_FILE:/绝对路径/文件名]\`（或 \`[SEND_IMAGE:/绝对路径/图片]\`），桥接器会自动上传并直接发到飞书群里作为附件。`,
+    ``,
+    ...collaborationSection,
+    ``,
+    `[近期对话记录]`,
+    recentBlock,
+    ``,
+    `[当前收到的消息 — 发送者: ${input.senderName}]`,
+    input.prompt,
+  ].join('\n');
+}
+
+function buildAgyTimeoutError(timeoutKind: 'idle' | 'wall' | undefined, config: AppConfig): string {
+  if (timeoutKind === 'idle') {
+    return `Antigravity 执行超时（连续 ${config.idleTimeoutSec}s 无任何输出/进度事件，判定卡死已中断）。`;
+  }
+  return `Antigravity 执行超时（总耗时超过 ${config.taskTimeoutSec}s 上限）。`;
+}
+
+export class AgyRunner {
+  private readonly config: AppConfig;
+
+  constructor(config: AppConfig) {
+    this.config = config;
+  }
+
+  async run(input: AgyRunInput): Promise<AgyRunResult> {
+    const wrappedPrompt = buildAgyPrompt(input, this.config);
+
+    const firstAttempt = await this.invokeOnce(
+      wrappedPrompt,
+      input.cwd,
+      input.conversationId,
+      input.signal,
+      input.onProgress,
+    );
+    if (firstAttempt.aborted) {
+      throw new Error('任务已被用户通过 /stop 中断。');
+    }
+    if (firstAttempt.timedOut) {
+      throw new Error(buildAgyTimeoutError(firstAttempt.timeoutKind, this.config));
+    }
+
+    if (firstAttempt.ok) {
+      return {
+        replyText: firstAttempt.replyText,
+        conversationId: firstAttempt.conversationId ?? input.conversationId,
+      };
+    }
+
+    // If resuming an old conversation ID failed, retry once with a fresh conversation.
+    if (input.conversationId) {
+      console.warn(
+        `[AgyRunner] Resume conversation ${input.conversationId} failed (${firstAttempt.errorMessage}), retrying fresh.`,
+      );
+      input.onProgress?.({ statusLine: '会话恢复失败，正在开启新会话重试...' });
+      const retry = await this.invokeOnce(
+        wrappedPrompt,
+        input.cwd,
+        undefined,
+        input.signal,
+        input.onProgress,
+      );
+      if (retry.aborted) {
+        throw new Error('任务已被用户通过 /stop 中断。');
+      }
+      if (retry.timedOut) {
+        throw new Error(buildAgyTimeoutError(retry.timeoutKind, this.config));
+      }
+      if (retry.ok) {
+        return {
+          replyText: retry.replyText,
+          conversationId: retry.conversationId,
+        };
+      }
+      throw new Error(retry.errorMessage || 'Antigravity 执行失败');
+    }
+
+    throw new Error(firstAttempt.errorMessage || 'Antigravity 执行失败');
+  }
+
+  private async invokeOnce(
+    prompt: string,
+    cwd: string,
+    conversationId: string | undefined,
+    signal: AbortSignal | undefined,
+    onProgress: ((update: RunnerProgress) => void) | undefined,
+  ): Promise<{
+    ok: boolean;
+    aborted: boolean;
+    timedOut: boolean;
+    timeoutKind?: 'idle' | 'wall';
+    replyText: string;
+    conversationId?: string;
+    errorMessage?: string;
+  }> {
+    const args: string[] = [
+      '-p',
+      prompt,
+      '--output-format',
+      'stream-json',
+      '--mode',
+      this.config.agyMode,
+      '--print-timeout',
+      `${this.config.taskTimeoutSec}s`,
+    ];
+
+    if (this.config.agyModel) {
+      args.push('--model', this.config.agyModel);
+    }
+    if (this.config.agySkipPermissions) {
+      args.push('--dangerously-skip-permissions');
+    }
+    if (conversationId) {
+      args.push('--conversation', conversationId);
+    }
+
+    let resolvedConvId = conversationId;
+    let streamedText = '';
+    let finalResponse: string | undefined;
+    let finalStatus: string | undefined;
+    let finalError: string | undefined;
+
+    const wallTimeoutMs =
+      this.config.taskTimeoutSec > 0 ? (this.config.taskTimeoutSec + 30) * 1000 : 0;
+
+    const res = await runChildProcess(this.config.agyBin, args, {
+      cwd,
+      timeoutMs: wallTimeoutMs,
+      idleTimeoutMs: this.config.idleTimeoutSec * 1000,
+      signal,
+      onStdoutLine: (rawLine) => {
+        const line = rawLine.trim();
+        if (!line.startsWith('{')) return;
+
+        let parsed: AgyStreamEvent;
+        try {
+          parsed = JSON.parse(line) as AgyStreamEvent;
+        } catch {
+          return;
+        }
+
+        if (parsed.conversation_id) {
+          resolvedConvId = parsed.conversation_id;
+        }
+
+        if (parsed.event === 'step_update' && parsed.step_update) {
+          const step = parsed.step_update;
+          if (step.conversation_id) {
+            resolvedConvId = step.conversation_id;
+          }
+          if (step.step_type === 'tool' && step.state === 'ACTIVE') {
+            const name = step.tool_name || step.tool_info?.name || 'tool';
+            onProgress?.({
+              toolEvent: summarizeToolCall(name, step.tool_info?.parameters),
+            });
+          } else if (step.step_type === 'agent_response' && typeof step.text_delta === 'string') {
+            streamedText += step.text_delta;
+            onProgress?.({ partialText: streamedText });
+          }
+          return;
+        }
+
+        if (parsed.event === 'result' && parsed.result) {
+          if (parsed.result.conversation_id) {
+            resolvedConvId = parsed.result.conversation_id;
+          }
+          if (typeof parsed.result.response === 'string') {
+            finalResponse = parsed.result.response;
+          }
+          if (parsed.result.status) {
+            finalStatus = parsed.result.status;
+          }
+          if (parsed.result.error || parsed.result.message) {
+            finalError = parsed.result.error || parsed.result.message;
+          }
+          return;
+        }
+
+        // Compatibility fallback if CLI emits single-line json without event wrapper.
+        if (typeof parsed.response === 'string') {
+          finalResponse = parsed.response;
+        }
+        if (parsed.status) {
+          finalStatus = parsed.status;
+        }
+        if (parsed.error || parsed.message) {
+          finalError = parsed.error || parsed.message;
+        }
+      },
+    });
+
+    if (res.aborted || res.timedOut) {
+      return {
+        ok: false,
+        aborted: res.aborted,
+        timedOut: res.timedOut,
+        timeoutKind: res.timeoutKind,
+        replyText: '',
+      };
+    }
+
+    const bestText = (finalResponse ?? streamedText).trim();
+    const statusOk = !finalStatus || finalStatus.toUpperCase() === 'SUCCESS';
+
+    if (res.exitCode === 0 && statusOk && bestText) {
+      return {
+        ok: true,
+        aborted: false,
+        timedOut: false,
+        replyText: bestText,
+        conversationId: resolvedConvId,
+      };
+    }
+
+    if (res.exitCode === 0 && statusOk && !finalError) {
+      return {
+        ok: true,
+        aborted: false,
+        timedOut: false,
+        replyText: '（已完成，无文本输出）',
+        conversationId: resolvedConvId,
+      };
+    }
+
+    const detail =
+      finalError ||
+      res.stderr.trim() ||
+      bestText ||
+      res.stdout.trim() ||
+      `exitCode=${res.exitCode}`;
+    return {
+      ok: false,
+      aborted: false,
+      timedOut: false,
+      replyText: '',
+      errorMessage: detail.slice(0, 800),
+    };
+  }
+}

@@ -1,0 +1,281 @@
+import crypto from 'node:crypto';
+import type { AppConfig } from '../config.js';
+import type { RecentMessage } from '../state.js';
+import { runChildProcess, type RunnerProgress } from './process-utils.js';
+
+export interface CodexRunInput {
+  sessionKey: string;
+  cwd: string;
+  epoch: number;
+  prompt: string;
+  senderName: string;
+  senderRole: 'user' | 'agy';
+  chatType?: 'p2p' | 'group';
+  recentMessages: RecentMessage[];
+  signal?: AbortSignal;
+  onProgress?: (update: RunnerProgress) => void;
+}
+
+export interface CodexRunResult {
+  replyText: string;
+  sessionName: string;
+}
+
+interface AcpxJsonRpcLine {
+  jsonrpc?: string;
+  method?: string;
+  params?: {
+    update?: {
+      sessionUpdate?: string;
+      title?: string;
+      name?: string;
+      status?: string;
+      content?: {
+        type?: string;
+        text?: string;
+      };
+    };
+  };
+  error?: {
+    message?: string;
+    code?: number;
+  };
+}
+
+export function buildCodexSessionName(sessionKey: string, cwd: string, epoch: number): string {
+  const hash = crypto
+    .createHash('sha1')
+    .update(`${sessionKey}::${cwd}::${epoch}`)
+    .digest('hex')
+    .slice(0, 10);
+  return `feishu-${hash}`;
+}
+
+export function buildCodexPrompt(input: CodexRunInput, config: AppConfig): string {
+  const agyName = config.agyBot.name;
+  const isDm = input.chatType === 'p2p';
+  const recentBlock =
+    input.recentMessages.length > 0
+      ? input.recentMessages
+          .slice(-8)
+          .map((m) => `- [${m.senderName}]: ${m.text.replace(/\s+/g, ' ').slice(0, 280)}`)
+          .join('\n')
+      : '(暂无历史消息)';
+
+  const handoffInstruction = isDm
+    ? `当前为单聊窗口（${agyName} 不在当前会话中）：完成后直接向用户汇报结果即可，不要在回复中输出 "@${agyName}"。`
+    : input.senderRole === 'agy'
+      ? `本次任务由 @${agyName} 派发：任务完成后请在最终回复末尾加上 "@${agyName}"，并附带清晰的结果摘要、改动文件与验证输出，以便 ${agyName} 在群内验收并向用户汇报。`
+      : `本次任务由群内用户直接派发：完成后直接向用户汇报结果即可，不需要在回复中添加 "@${agyName}"（除非你明确需要把结果交由 ${agyName} 接力处理）。`;
+
+  return [
+    isDm ? `[飞书单聊任务]` : `[飞书协作群任务]`,
+    `你的身份: ${config.codexBot.name} (OpenAI Codex 编程执行体)`,
+    `当前工作目录 (cwd): ${input.cwd}`,
+    `派发人: ${input.senderName}`,
+    ``,
+    `[飞书展示与发文件规则]`,
+    `1. 你的回复会以飞书卡片 Markdown (Card 2.0) 渲染，请直接使用标准 Markdown（标题、表格、代码块、列表）。`,
+    `2. 若需向飞书群发送本地文件或图片，可在回复中单独一行输出 \`[SEND_FILE:/绝对路径/文件名]\` 或 \`[SEND_IMAGE:/绝对路径/图片]\`。`,
+    ``,
+    `[汇报规则]`,
+    handoffInstruction,
+    ``,
+    `[近期对话上下文]`,
+    recentBlock,
+    ``,
+    `[任务指令]`,
+    input.prompt,
+  ].join('\n');
+}
+
+function buildTimeoutMessage(
+  botName: string,
+  timeoutKind: 'idle' | 'wall' | undefined,
+  config: AppConfig,
+  partialText: string,
+): string {
+  const reason =
+    timeoutKind === 'idle'
+      ? `连续 ${config.idleTimeoutSec}s 无任何输出/进度事件，判定进程卡死已中断`
+      : `总耗时超过 ${config.taskTimeoutSec}s 上限`;
+
+  const trimmed = partialText.trim();
+  const excerpt = trimmed ? `\n\n中断前已输出片段：\n${trimmed.slice(-400)}` : '';
+  return `Codex 执行超时（${reason}）。同一会话已保留，发送 \`@${botName} 继续\` 即可接着执行。${excerpt}`;
+}
+
+export class CodexRunner {
+  private readonly config: AppConfig;
+  private readonly configuredSessions = new Set<string>();
+
+  constructor(config: AppConfig) {
+    this.config = config;
+  }
+
+  private getPermissionArgs(): string[] {
+    if (this.config.codexPermissions === 'approve-all') {
+      return ['--approve-all'];
+    }
+    return ['--approve-reads', '--non-interactive-permissions', 'deny'];
+  }
+
+  private async applySessionModelConfig(
+    cwd: string,
+    sessionName: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const key = `${cwd}::${sessionName}`;
+    if (this.configuredSessions.has(key)) return;
+
+    const settings: Array<[string, string | undefined]> = [
+      ['model', this.config.codexModel],
+      ['reasoning_effort', this.config.codexReasoningEffort],
+    ];
+
+    for (const [k, v] of settings) {
+      if (!v) continue;
+      try {
+        const res = await runChildProcess(
+          this.config.acpxBin,
+          ['--cwd', cwd, 'codex', 'set', '-s', sessionName, k, v],
+          {
+            cwd,
+            timeoutMs: 30_000,
+            signal,
+          },
+        );
+        if (res.aborted) {
+          throw new Error('任务已被用户通过 /stop 中断。');
+        }
+        if (res.exitCode !== 0) {
+          console.warn(
+            `[CodexRunner] acpx set ${k}=${v} returned code=${res.exitCode}: ${(res.stderr || res.stdout).trim().slice(0, 200)}`,
+          );
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('/stop')) {
+          throw err;
+        }
+        console.warn(`[CodexRunner] Failed to apply ${k}=${v}:`, err);
+      }
+    }
+
+    this.configuredSessions.add(key);
+  }
+
+  async ensureSession(cwd: string, sessionName: string, signal?: AbortSignal): Promise<void> {
+    const res = await runChildProcess(
+      this.config.acpxBin,
+      ['--cwd', cwd, 'codex', 'sessions', 'ensure', '-s', sessionName],
+      {
+        cwd,
+        timeoutMs: 60_000,
+        signal,
+      },
+    );
+    if (res.aborted) {
+      throw new Error('任务已被用户通过 /stop 中断。');
+    }
+    if (res.exitCode !== 0) {
+      const detail = res.stderr.trim() || res.stdout.trim() || `exitCode=${res.exitCode}`;
+      throw new Error(`acpx sessions ensure 失败: ${detail.slice(0, 600)}`);
+    }
+  }
+
+  async closeSession(cwd: string, sessionName: string): Promise<void> {
+    this.configuredSessions.delete(`${cwd}::${sessionName}`);
+    try {
+      await runChildProcess(
+        this.config.acpxBin,
+        ['--cwd', cwd, 'codex', 'sessions', 'close', sessionName],
+        {
+          cwd,
+          timeoutMs: 15_000,
+        },
+      );
+    } catch {
+      // Best-effort cleanup.
+    }
+  }
+
+  async run(input: CodexRunInput): Promise<CodexRunResult> {
+    const sessionName = buildCodexSessionName(input.sessionKey, input.cwd, input.epoch);
+    await this.ensureSession(input.cwd, sessionName, input.signal);
+    await this.applySessionModelConfig(input.cwd, sessionName, input.signal);
+
+    const wrappedPrompt = buildCodexPrompt(input, this.config);
+    const args = ['--cwd', input.cwd, ...this.getPermissionArgs()];
+    if (this.config.codexModel) {
+      args.push('--model', this.config.codexModel);
+    }
+    if (this.config.taskTimeoutSec > 0) {
+      args.push('--timeout', String(this.config.taskTimeoutSec));
+    }
+    args.push('--format', 'json', 'codex', '-s', sessionName, wrappedPrompt);
+
+    let streamedText = '';
+    let rpcError: string | undefined;
+
+    const wallTimeoutMs =
+      this.config.taskTimeoutSec > 0 ? (this.config.taskTimeoutSec + 30) * 1000 : 0;
+
+    const res = await runChildProcess(this.config.acpxBin, args, {
+      cwd: input.cwd,
+      timeoutMs: wallTimeoutMs,
+      idleTimeoutMs: this.config.idleTimeoutSec * 1000,
+      signal: input.signal,
+      onStdoutLine: (rawLine) => {
+        const line = rawLine.trim();
+        if (!line.startsWith('{')) return;
+
+        let parsed: AcpxJsonRpcLine;
+        try {
+          parsed = JSON.parse(line) as AcpxJsonRpcLine;
+        } catch {
+          return;
+        }
+
+        if (parsed.error?.message) {
+          rpcError = parsed.error.message;
+          return;
+        }
+
+        const update = parsed.params?.update;
+        if (!update) return;
+
+        if (update.sessionUpdate === 'tool_call') {
+          const label = update.title || update.name || 'tool';
+          input.onProgress?.({ toolEvent: label });
+        } else if (
+          update.sessionUpdate === 'agent_message_chunk' &&
+          update.content?.type === 'text' &&
+          typeof update.content.text === 'string'
+        ) {
+          streamedText += update.content.text;
+          input.onProgress?.({ partialText: streamedText });
+        }
+      },
+    });
+
+    if (res.aborted) {
+      throw new Error('任务已被用户通过 /stop 中断。');
+    }
+    if (res.timedOut) {
+      throw new Error(
+        buildTimeoutMessage(this.config.codexBot.name, res.timeoutKind, this.config, streamedText),
+      );
+    }
+
+    const finalText = streamedText.trim();
+    if (res.exitCode === 0 && !rpcError) {
+      return {
+        replyText: finalText || '（Codex 已执行完成，但未返回文本内容）',
+        sessionName,
+      };
+    }
+
+    const detail = rpcError || res.stderr.trim() || finalText || res.stdout.trim() || `exitCode=${res.exitCode}`;
+    throw new Error(`Codex 执行失败: ${detail.slice(0, 800)}`);
+  }
+}
