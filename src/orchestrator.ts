@@ -45,19 +45,23 @@ export interface OrchestratorDeps {
   dedupTtlMs?: number;
   progressPatchIntervalMs?: number;
   maxProgressPatches?: number;
+  maxProgressCards?: number;
   finalNewMessageAfterSec?: number;
 }
 
 interface ActiveTurnHandle {
+  queueKey: string;
   bot: BotMessenger;
   chatId: string;
   progressMsgId?: string;
   startedAt: number;
+  statusLine: string;
+  lastToolEvent?: string;
   controller: AbortController;
 }
 
 const DEFAULT_DEDUP_TTL_MS = 10 * 60 * 1000;
-const DEFAULT_PROGRESS_PATCH_INTERVAL_MS = 3000;
+const DEFAULT_PROGRESS_PATCH_INTERVAL_MS = 5000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000;
 const MAX_STREAM_PREVIEW_CHARS = 6000;
 
@@ -72,6 +76,7 @@ export class Orchestrator {
   private readonly dedupTtlMs: number;
   private readonly progressPatchIntervalMs: number;
   private readonly maxProgressPatches: number;
+  private readonly maxProgressCards: number;
   private readonly finalNewMessageAfterSec: number;
 
   private readonly seenMessageIds = new Map<string, number>();
@@ -96,7 +101,9 @@ export class Orchestrator {
     this.progressPatchIntervalMs =
       deps.progressPatchIntervalMs ?? DEFAULT_PROGRESS_PATCH_INTERVAL_MS;
     this.maxProgressPatches =
-      deps.maxProgressPatches ?? (this.channel === 'telegram' ? 30 : 12);
+      deps.maxProgressPatches ?? (this.channel === 'telegram' ? 30 : 15);
+    this.maxProgressCards =
+      deps.maxProgressCards ?? (this.channel === 'telegram' ? 3 : 5);
     this.finalNewMessageAfterSec =
       deps.finalNewMessageAfterSec ?? (this.channel === 'telegram' ? 0 : 15);
   }
@@ -306,12 +313,14 @@ export class Orchestrator {
         const codexActive = this.activeControllers.has(`codex:${sessionKey}`);
         const agyPending = this.pendingCounts.get(`agy:${sessionKey}`) ?? 0;
         const codexPending = this.pendingCounts.get(`codex:${sessionKey}`) ?? 0;
+        const agyLive = this.formatActiveTurnSummary(`agy:${sessionKey}`);
+        const codexLive = this.formatActiveTurnSummary(`codex:${sessionKey}`);
         const codexModelLabel = `${this.config.codexModel ?? 'default'}[${this.config.codexReasoningEffort ?? 'default'}]`;
         const text = [
           `- **工作目录 (cwd)**：\`${session.cwd}\``,
           `- **会话粒度**：\`${this.config.sessionScope}\` (\`${sessionKey}\`)`,
-          `- **${this.bots.agy.displayName}**：${agyActive ? '🟢 运行中' : '⚪ 空闲'}（排队 ${agyPending}） | model: \`${this.config.agyModel ?? 'default'}\` | conversation: \`${session.agyConversationId ?? '未开始'}\``,
-          `- **${this.bots.codex.displayName}**：${codexActive ? '🟢 运行中' : '⚪ 空闲'}（排队 ${codexPending}） | model: \`${codexModelLabel}\` | session: \`${codexName}\``,
+          `- **${this.bots.agy.displayName}**：${agyActive ? '🟢 运行中' : '⚪ 空闲'}（排队 ${agyPending}） | model: \`${this.config.agyModel ?? 'default'}\` | conversation: \`${session.agyConversationId ?? '未开始'}\`${agyLive ? ` | ${agyLive}` : ''}`,
+          `- **${this.bots.codex.displayName}**：${codexActive ? '🟢 运行中' : '⚪ 空闲'}（排队 ${codexPending}） | model: \`${codexModelLabel}\` | session: \`${codexName}\`${codexLive ? ` | ${codexLive}` : ''}`,
           `- **机器人接力上限**：${this.config.maxBotHops} 轮`,
         ].join('\n');
         const sent = await responder.sendMarkdownCard(msg.chatId, text, {
@@ -440,6 +449,23 @@ export class Orchestrator {
     }
   }
 
+  private formatActiveTurnSummary(queueKey: string): string | undefined {
+    for (const turn of this.activeTurns.values()) {
+      if (turn.queueKey === queueKey) {
+        const elapsedSec = Math.max(1, Math.round((Date.now() - turn.startedAt) / 1000));
+        const parts = [`已耗时 ${elapsedSec}s`];
+        if (turn.statusLine) {
+          parts.push(turn.statusLine);
+        }
+        if (turn.lastToolEvent) {
+          parts.push(`最近工具 \`${turn.lastToolEvent}\``);
+        }
+        return parts.join(' · ');
+      }
+    }
+    return undefined;
+  }
+
   private enqueueBotTurn(params: {
     targetBot: BotId;
     sessionKey: string;
@@ -457,12 +483,18 @@ export class Orchestrator {
 
     if (ahead > 0) {
       const bot = this.bots[params.targetBot];
+      const liveSummary = this.formatActiveTurnSummary(queueKey);
+      const queueLines = [
+        `⏳ 已收到，前面有 **${ahead}** 个任务执行中，已为你排队（发送 \`/stop\` 可中断当前任务）。`,
+      ];
+      if (liveSummary) {
+        queueLines.push(`> 当前任务进展：${liveSummary}`);
+      }
       void bot
-        .sendMarkdownCard(
-          params.chatId,
-          `⏳ 已收到，前面有 **${ahead}** 个任务执行中，已为你排队（发送 \`/stop\` 可中断当前任务）。`,
-          { replyToMessageId: params.replyToMessageId, template: 'grey' },
-        )
+        .sendMarkdownCard(params.chatId, queueLines.join('\n'), {
+          replyToMessageId: params.replyToMessageId,
+          template: 'grey',
+        })
         .then((ids) => this.markSentMessageIds(ids))
         .catch(() => undefined);
     }
@@ -519,22 +551,28 @@ export class Orchestrator {
     }
 
     const turnId = `${activeKey}:${startedAt}:${Math.random().toString(36).slice(2, 8)}`;
-    this.activeTurns.set(turnId, {
+    const activeTurn: ActiveTurnHandle = {
+      queueKey: activeKey,
       bot,
       chatId: params.chatId,
       progressMsgId,
       startedAt,
+      statusLine: '正在思考与分析任务...',
       controller,
-    });
+    };
+    this.activeTurns.set(turnId, activeTurn);
 
     const toolEvents: string[] = [];
     let statusLine = '';
     let partialText = '';
     let finished = false;
-    let lastPatchAt = 0;
+    let lastPatchAt = startedAt;
     let patchPending = false;
     let progressPatchCount = 0;
+    let progressCardCount = progressMsgId ? 1 : 0;
     let patchDisabled = false;
+    let rotating = false;
+    let capNoticeSent = false;
     let inFlightPatch: Promise<void> = Promise.resolve();
 
     const maxChunkChars = bot.maxChunkChars ?? 9000;
@@ -566,15 +604,71 @@ export class Orchestrator {
     };
 
     const flushProgressPatch = () => {
-      if (finished || !progressMsgId || patchDisabled || progressPatchCount >= this.maxProgressPatches) {
+      if (finished || !progressMsgId || patchDisabled || rotating) {
         return;
       }
-      progressPatchCount += 1;
       const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
       const body = renderLiveBody();
       const footer = `⏱️ 已耗时 ${elapsedSec}s · cwd: \`${cwdLabel}\` · 发送 \`/stop\` 可中断`;
       lastPatchAt = Date.now();
       patchPending = false;
+
+      if (progressPatchCount >= this.maxProgressPatches) {
+        if (progressCardCount < this.maxProgressCards) {
+          rotating = true;
+          const oldId = progressMsgId;
+          inFlightPatch = inFlightPatch
+            .then(async () => {
+              if (finished) return;
+              await bot
+                .updateMarkdownCard(oldId, body, {
+                  footer: `📌 前 ${elapsedSec}s 进度已归档，最新实时进度见下方续卡`,
+                  template: 'grey',
+                })
+                .catch(() => false);
+              if (finished) return;
+              const nextIds = await bot.sendMarkdownCard(params.chatId, body, {
+                footer,
+                template: 'wathet',
+              });
+              this.markSentMessageIds(nextIds);
+              if (nextIds[0]) {
+                progressMsgId = nextIds[0];
+                activeTurn.progressMsgId = nextIds[0];
+                progressCardCount += 1;
+                progressPatchCount = 0;
+                lastPatchAt = Date.now();
+              } else {
+                patchDisabled = true;
+              }
+            })
+            .catch(() => {
+              patchDisabled = true;
+            })
+            .finally(() => {
+              rotating = false;
+            });
+          return;
+        }
+
+        if (!capNoticeSent) {
+          capNoticeSent = true;
+          patchDisabled = true;
+          const targetId = progressMsgId;
+          inFlightPatch = inFlightPatch
+            .then(async () => {
+              if (finished) return;
+              await bot.updateMarkdownCard(targetId, body, {
+                footer: `⏱️ 已耗时 ${elapsedSec}s · 任务仍在后台执行，完成后将发新消息通知 · 发送 \`/stop\` 可中断`,
+                template: 'wathet',
+              });
+            })
+            .catch(() => undefined);
+        }
+        return;
+      }
+
+      progressPatchCount += 1;
       const targetId = progressMsgId;
       inFlightPatch = inFlightPatch
         .then(async () => {
@@ -612,12 +706,14 @@ export class Orchestrator {
       let changed = false;
       if (update.statusLine && update.statusLine !== statusLine) {
         statusLine = update.statusLine;
+        activeTurn.statusLine = update.statusLine;
         changed = true;
       }
       if (update.toolEvent) {
         if (toolEvents[toolEvents.length - 1] !== update.toolEvent) {
           toolEvents.push(update.toolEvent);
           if (toolEvents.length > 8) toolEvents.shift();
+          activeTurn.lastToolEvent = update.toolEvent;
           changed = true;
         }
       }

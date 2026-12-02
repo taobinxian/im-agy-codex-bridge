@@ -830,6 +830,7 @@ test('Orchestrator caps intermediate patches and falls back to sendMarkdownCard 
       codexRunner,
       progressPatchIntervalMs: 1,
       maxProgressPatches: 2,
+      maxProgressCards: 1,
       finalNewMessageAfterSec: 999,
     });
 
@@ -848,8 +849,9 @@ test('Orchestrator caps intermediate patches and falls back to sendMarkdownCard 
     });
     await flushMicrotasks();
 
-    // 2 intermediate patches + 1 failed final patch attempt = 3 patches total
-    assert.equal(agyBot.patches.length, 3);
+    // 2 intermediate patches + 1 cap-notice patch + 1 failed final patch attempt = 4 patches total
+    assert.equal(agyBot.patches.length, 4);
+    assert.ok(agyBot.patches.some((p) => p.opts?.footer?.includes('任务仍在后台执行')));
     // Initial progress card + fallback new final card = 2 sent messages
     assert.equal(agyBot.sent.length, 2);
     assert.ok(agyBot.sent[1].text.includes('最终完整答复内容'));
@@ -1064,4 +1066,164 @@ test('withFeishuRetry retries transient errors and rejects permanent errors imme
     (err: unknown) => (err as { response?: { status?: number } })?.response?.status === 400,
   );
   assert.equal(permCalls, 1);
+});
+
+test('Orchestrator rotates to a fresh progress card when maxProgressPatches is reached', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-rotate-'));
+  try {
+    const config = createTestConfig(tmpDir, 2);
+    const stateStore = new StateStore(config.stateFile, tmpDir);
+    const agyBot = new MockBotMessenger('agy', 'ou_agy_bot', 'Antigravity');
+    const codexBot = new MockBotMessenger('codex', 'ou_codex_bot', 'Codex');
+
+    const agyRunner: AgyRunnerLike = {
+      async run(input) {
+        for (let i = 1; i <= 5; i += 1) {
+          input.onProgress?.({ toolEvent: `tool-${i}`, partialText: `part-${i}` });
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        return { replyText: '全部执行完成', conversationId: 'conv_rotate_1' };
+      },
+    };
+    const codexRunner: CodexRunnerLike = {
+      async run() {
+        return { replyText: 'ok', sessionName: 's' };
+      },
+      async closeSession() {
+        return;
+      },
+    };
+
+    const orchestrator = new Orchestrator({
+      config,
+      stateStore,
+      agyBot,
+      codexBot,
+      agyRunner,
+      codexRunner,
+      progressPatchIntervalMs: 1,
+      maxProgressPatches: 2,
+      maxProgressCards: 3,
+      finalNewMessageAfterSec: 999,
+    });
+
+    await orchestrator.handleIncomingMessage({
+      botId: 'agy',
+      messageId: 'om_rot_1',
+      chatId: 'oc_chat_rot',
+      chatType: 'p2p',
+      senderType: 'user',
+      senderOpenId: 'ou_human_1',
+      senderUnionId: 'on_human_1',
+      messageType: 'text',
+      text: '长任务续卡测试',
+      mentionedSelf: true,
+      mentions: [],
+    });
+    await flushMicrotasks();
+
+    // Initial progress card + at least 1 rotated progress card
+    assert.ok(agyBot.sent.length >= 2);
+    const firstCardId = agyBot.sent[0].id;
+    const secondCardId = agyBot.sent[1].id;
+    assert.notEqual(firstCardId, secondCardId);
+    assert.ok(
+      agyBot.patches.some(
+        (p) => p.messageId === firstCardId && p.opts?.footer?.includes('最新实时进度见下方续卡'),
+      ),
+    );
+    assert.ok(
+      agyBot.patches.some(
+        (p) => p.messageId === secondCardId && p.markdown.includes('全部执行完成'),
+      ),
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Orchestrator includes live running task summary in queued notice card', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-queue-live-'));
+  try {
+    const config = createTestConfig(tmpDir, 2);
+    const stateStore = new StateStore(config.stateFile, tmpDir);
+    const agyBot = new MockBotMessenger('agy', 'ou_agy_bot', 'Antigravity');
+    const codexBot = new MockBotMessenger('codex', 'ou_codex_bot', 'Codex');
+
+    let releaseFirst!: () => void;
+    const firstDone = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let runs = 0;
+
+    const agyRunner: AgyRunnerLike = {
+      async run(input) {
+        runs += 1;
+        if (runs === 1) {
+          input.onProgress?.({ statusLine: '正在执行工具...', toolEvent: 'edit_file (revise_all.py)' });
+          await firstDone;
+          return { replyText: '第一条完成', conversationId: 'conv_q_1' };
+        }
+        return { replyText: '第二条完成', conversationId: 'conv_q_1' };
+      },
+    };
+    const codexRunner: CodexRunnerLike = {
+      async run() {
+        return { replyText: 'ok', sessionName: 's' };
+      },
+      async closeSession() {
+        return;
+      },
+    };
+
+    const orchestrator = new Orchestrator({
+      config,
+      stateStore,
+      agyBot,
+      codexBot,
+      agyRunner,
+      codexRunner,
+      progressPatchIntervalMs: 500,
+    });
+
+    await orchestrator.handleIncomingMessage({
+      botId: 'agy',
+      messageId: 'om_q_1',
+      chatId: 'oc_chat_q',
+      chatType: 'p2p',
+      senderType: 'user',
+      senderOpenId: 'ou_human_1',
+      senderUnionId: 'on_human_1',
+      messageType: 'text',
+      text: '重活任务',
+      mentionedSelf: true,
+      mentions: [],
+    });
+    await flushMicrotasks(10);
+
+    await orchestrator.handleIncomingMessage({
+      botId: 'agy',
+      messageId: 'om_q_2',
+      chatId: 'oc_chat_q',
+      chatType: 'p2p',
+      senderType: 'user',
+      senderOpenId: 'ou_human_1',
+      senderUnionId: 'on_human_1',
+      messageType: 'text',
+      text: '啥进度了',
+      mentionedSelf: true,
+      mentions: [],
+    });
+    await flushMicrotasks(10);
+
+    const queueCard = agyBot.sent.find((m) => m.text.includes('前面有 **1** 个任务执行中'));
+    assert.ok(queueCard);
+    assert.ok(queueCard.text.includes('当前任务进展'));
+    assert.ok(queueCard.text.includes('edit_file (revise_all.py)'));
+
+    releaseFirst();
+    await flushMicrotasks();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
