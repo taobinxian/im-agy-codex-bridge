@@ -442,7 +442,7 @@ export class BotClient implements BotMessenger {
     messageId: string,
     markdown: string,
     opts?: MarkdownCardOptions,
-  ): Promise<void> {
+  ): Promise<boolean> {
     try {
       const card = buildMarkdownCard(markdown, opts);
       const res = await this.client.im.v1.message.patch({
@@ -451,9 +451,12 @@ export class BotClient implements BotMessenger {
       });
       if (res?.code && res.code !== 0) {
         console.warn(`[BotClient:${this.id}] card patch code=${res.code}: ${res.msg ?? 'unknown'}`);
+        return false;
       }
+      return true;
     } catch (err) {
       console.warn(`[BotClient:${this.id}] card patch error:`, formatFeishuApiError(err));
+      return false;
     }
   }
 

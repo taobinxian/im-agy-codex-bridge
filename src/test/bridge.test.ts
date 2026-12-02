@@ -24,6 +24,7 @@ import {
   type AtReplacement,
 } from '../mentions.js';
 import { Orchestrator, type AgyRunnerLike, type BotMessenger, type CodexRunnerLike } from '../orchestrator.js';
+import { AgyStreamAccumulator } from '../runners/agy-runner.js';
 import { runChildProcess } from '../runners/process-utils.js';
 import { StateStore } from '../state.js';
 import { normalizeTelegramUpdate } from '../telegram/bot-client.js';
@@ -226,6 +227,7 @@ class MockBotMessenger implements BotMessenger {
   readonly sent: Array<{ chatId: string; text: string; replyTo?: string; id: string }> = [];
   readonly patches: Array<{ messageId: string; markdown: string; opts?: MarkdownCardOptions }> = [];
   readonly uploadedFiles: Array<{ chatId: string; rawPath: string; replyTo?: string }> = [];
+  patchShouldFail = false;
   private seq = 0;
 
   constructor(
@@ -264,8 +266,9 @@ class MockBotMessenger implements BotMessenger {
     messageId: string,
     markdown: string,
     opts?: MarkdownCardOptions,
-  ): Promise<void> {
+  ): Promise<boolean> {
     this.patches.push({ messageId, markdown, opts });
+    return !this.patchShouldFail;
   }
 
   async sendLocalFile(
@@ -787,4 +790,228 @@ test('loadConfig validates Feishu-only, Telegram-only, dual-channel, and rejects
       else process.env[k] = val;
     }
   }
+});
+
+test('Orchestrator caps intermediate patches and falls back to sendMarkdownCard when final patch fails', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-patch-fallback-'));
+  try {
+    const config = createTestConfig(tmpDir, 2);
+    const stateStore = new StateStore(config.stateFile, tmpDir);
+    const agyBot = new MockBotMessenger('agy', 'ou_agy_bot', 'Antigravity');
+    const codexBot = new MockBotMessenger('codex', 'ou_codex_bot', 'Codex');
+
+    const agyRunner: AgyRunnerLike = {
+      async run(input) {
+        for (let i = 1; i <= 6; i += 1) {
+          input.onProgress?.({ toolEvent: `step-${i}`, partialText: `chunk-${i}` });
+          await new Promise((r) => setTimeout(r, 8));
+        }
+        agyBot.patchShouldFail = true;
+        return { replyText: '最终完整答复内容', conversationId: 'conv_fallback_1' };
+      },
+    };
+    const codexRunner: CodexRunnerLike = {
+      async run() {
+        return { replyText: 'ok', sessionName: 's' };
+      },
+      async closeSession() {
+        return;
+      },
+    };
+
+    const orchestrator = new Orchestrator({
+      config,
+      stateStore,
+      agyBot,
+      codexBot,
+      agyRunner,
+      codexRunner,
+      progressPatchIntervalMs: 1,
+      maxProgressPatches: 2,
+      finalNewMessageAfterSec: 999,
+    });
+
+    await orchestrator.handleIncomingMessage({
+      botId: 'agy',
+      messageId: 'om_patch_fb_1',
+      chatId: 'oc_chat_fb',
+      chatType: 'group',
+      senderType: 'user',
+      senderOpenId: 'ou_human_1',
+      senderUnionId: 'on_human_1',
+      messageType: 'text',
+      text: '测试补丁失败兜底',
+      mentionedSelf: true,
+      mentions: [],
+    });
+    await flushMicrotasks();
+
+    // 2 intermediate patches + 1 failed final patch attempt = 3 patches total
+    assert.equal(agyBot.patches.length, 3);
+    // Initial progress card + fallback new final card = 2 sent messages
+    assert.equal(agyBot.sent.length, 2);
+    assert.ok(agyBot.sent[1].text.includes('最终完整答复内容'));
+    assert.equal(agyBot.sent[1].replyTo, 'om_patch_fb_1');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Orchestrator sends a fresh final notification card when elapsed >= finalNewMessageAfterSec', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-fresh-final-'));
+  try {
+    const config = createTestConfig(tmpDir, 2);
+    const stateStore = new StateStore(config.stateFile, tmpDir);
+    const agyBot = new MockBotMessenger('agy', 'ou_agy_bot', 'Antigravity');
+    const codexBot = new MockBotMessenger('codex', 'ou_codex_bot', 'Codex');
+
+    const agyRunner: AgyRunnerLike = {
+      async run() {
+        await new Promise((r) => setTimeout(r, 40));
+        return { replyText: '长任务最终结论', conversationId: 'conv_long_1' };
+      },
+    };
+    const codexRunner: CodexRunnerLike = {
+      async run() {
+        return { replyText: 'ok', sessionName: 's' };
+      },
+      async closeSession() {
+        return;
+      },
+    };
+
+    const orchestrator = new Orchestrator({
+      config,
+      stateStore,
+      agyBot,
+      codexBot,
+      agyRunner,
+      codexRunner,
+      progressPatchIntervalMs: 500,
+      finalNewMessageAfterSec: 1,
+    });
+
+    await orchestrator.handleIncomingMessage({
+      botId: 'agy',
+      messageId: 'om_fresh_1',
+      chatId: 'oc_chat_fresh',
+      chatType: 'p2p',
+      senderType: 'user',
+      senderOpenId: 'ou_human_1',
+      senderUnionId: 'on_human_1',
+      messageType: 'text',
+      text: '长任务测试',
+      mentionedSelf: true,
+      mentions: [],
+    });
+    await flushMicrotasks();
+
+    assert.equal(agyBot.sent.length, 2);
+    assert.ok(agyBot.sent[1].text.includes('长任务最终结论'));
+    assert.ok(agyBot.patches.some((p) => p.markdown.includes('完整结果已发送至下方新消息')));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Orchestrator.shutdown aborts active runs and updates in-flight progress card', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-shutdown-'));
+  try {
+    const config = createTestConfig(tmpDir, 2);
+    const stateStore = new StateStore(config.stateFile, tmpDir);
+    const agyBot = new MockBotMessenger('agy', 'ou_agy_bot', 'Antigravity');
+    const codexBot = new MockBotMessenger('codex', 'ou_codex_bot', 'Codex');
+
+    let signalAborted = false;
+    const agyRunner: AgyRunnerLike = {
+      run(input) {
+        return new Promise((_resolve, reject) => {
+          input.signal?.addEventListener('abort', () => {
+            signalAborted = true;
+            reject(new Error('aborted'));
+          });
+        });
+      },
+    };
+    const codexRunner: CodexRunnerLike = {
+      async run() {
+        return { replyText: 'ok', sessionName: 's' };
+      },
+      async closeSession() {
+        return;
+      },
+    };
+
+    const orchestrator = new Orchestrator({
+      config,
+      stateStore,
+      agyBot,
+      codexBot,
+      agyRunner,
+      codexRunner,
+      progressPatchIntervalMs: 500,
+    });
+
+    await orchestrator.handleIncomingMessage({
+      botId: 'agy',
+      messageId: 'om_sd_1',
+      chatId: 'oc_chat_sd',
+      chatType: 'p2p',
+      senderType: 'user',
+      senderOpenId: 'ou_human_1',
+      senderUnionId: 'on_human_1',
+      messageType: 'text',
+      text: '运行中',
+      mentionedSelf: true,
+      mentions: [],
+    });
+    await flushMicrotasks(10);
+
+    await orchestrator.shutdown('测试重启中断通知');
+    await flushMicrotasks(10);
+
+    assert.equal(signalAborted, true);
+    assert.ok(agyBot.patches.some((p) => p.markdown.includes('测试重启中断通知')));
+    assert.equal(agyBot.sent.length, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('AgyStreamAccumulator separates multi-turn agent responses by step_index and emits phase status lines', () => {
+  const acc = new AgyStreamAccumulator();
+  const updates: Array<{ statusLine?: string; toolEvent?: string; partialText?: string }> = [];
+  const onProgress = (u: { statusLine?: string; toolEvent?: string; partialText?: string }) => {
+    updates.push(u);
+  };
+
+  acc.handleEvent(
+    { event: 'step_update', step_update: { step_index: 1, step_type: 'thinking', state: 'ACTIVE' } },
+    onProgress,
+  );
+  acc.handleEvent(
+    { event: 'step_update', step_update: { step_index: 2, step_type: 'agent_response', text_delta: '第一段分析' } },
+    onProgress,
+  );
+  acc.handleEvent(
+    {
+      event: 'step_update',
+      step_update: { step_index: 3, step_type: 'tool', state: 'ACTIVE', tool_name: 'read_file' },
+    },
+    onProgress,
+  );
+  acc.handleEvent(
+    { event: 'step_update', step_update: { step_index: 3, step_type: 'tool', state: 'DONE' } },
+    onProgress,
+  );
+  acc.handleEvent(
+    { event: 'step_update', step_update: { step_index: 4, step_type: 'agent_response', text_delta: '第二段结论' } },
+    onProgress,
+  );
+
+  assert.equal(acc.streamedText, '第一段分析\n\n第二段结论');
+  assert.ok(updates.some((u) => u.statusLine === '正在思考与规划...'));
+  assert.ok(updates.some((u) => u.statusLine === '正在执行工具...' && u.toolEvent === 'read_file'));
+  assert.ok(updates.some((u) => u.statusLine === '工具执行完成，继续分析中...'));
+  assert.ok(updates.some((u) => u.statusLine === '正在生成回复...'));
 });

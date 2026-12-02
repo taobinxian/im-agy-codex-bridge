@@ -468,9 +468,9 @@ export class TelegramBotClient implements BotMessenger {
     compositeMessageId: string,
     markdown: string,
     opts?: MarkdownCardOptions,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const decoded = decodeTelegramMessageId(compositeMessageId);
-    if (!decoded) return;
+    if (!decoded) return false;
 
     const html = markdownToTelegramHtml(markdown, opts);
     try {
@@ -487,10 +487,11 @@ export class TelegramBotClient implements BotMessenger {
         },
         { proxyUrl: this.proxyUrl, timeoutMs: 15_000 },
       );
+      return true;
     } catch (err) {
       if (err instanceof TelegramApiError) {
         if (err.message.includes('message is not modified')) {
-          return;
+          return true;
         }
         if (err.errorCode === 400) {
           try {
@@ -506,13 +507,19 @@ export class TelegramBotClient implements BotMessenger {
               },
               { proxyUrl: this.proxyUrl, timeoutMs: 15_000 },
             );
-            return;
+            return true;
           } catch (fallbackErr) {
+            if (
+              fallbackErr instanceof TelegramApiError &&
+              fallbackErr.message.includes('message is not modified')
+            ) {
+              return true;
+            }
             console.warn(
               `[TelegramBot:${this.id}] editMessageText fallback error:`,
               fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
             );
-            return;
+            return false;
           }
         }
       }
@@ -520,6 +527,7 @@ export class TelegramBotClient implements BotMessenger {
         `[TelegramBot:${this.id}] editMessageText error:`,
         err instanceof Error ? err.message : String(err),
       );
+      return false;
     }
   }
 

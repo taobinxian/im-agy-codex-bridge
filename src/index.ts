@@ -25,6 +25,7 @@ async function main(): Promise<void> {
 
   const stateStore = new StateStore(config.stateFile, config.defaultCwd);
   const stopHandlers: Array<() => void> = [];
+  const orchestrators: Orchestrator[] = [];
   const startupLogs: string[] = [];
 
   if (config.feishuEnabled) {
@@ -39,6 +40,7 @@ async function main(): Promise<void> {
       agyBot: feishuAgy,
       codexBot: feishuCodex,
     });
+    orchestrators.push(feishuOrchestrator);
 
     await Promise.all([
       feishuAgy.start((msg) => feishuOrchestrator.handleIncomingMessage(msg)),
@@ -71,8 +73,9 @@ async function main(): Promise<void> {
       stateStore,
       agyBot: tgAgy,
       codexBot: tgCodex,
-      progressPatchIntervalMs: 2500,
+      progressPatchIntervalMs: 3000,
     });
+    orchestrators.push(tgOrchestrator);
 
     await Promise.all([
       tgAgy.start((msg) => tgOrchestrator.handleIncomingMessage(msg)),
@@ -100,16 +103,26 @@ async function main(): Promise<void> {
   console.log(`- Max Bot Hops    : ${config.maxBotHops}`);
   console.log('====================================================');
 
-  const shutdown = (signal: string) => {
+  let shuttingDown = false;
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log(`\nReceived ${signal}, shutting down active channel clients...`);
     for (const stop of stopHandlers) {
       stop();
     }
+    const forceTimer = setTimeout(() => process.exit(0), 5000);
+    forceTimer.unref();
+    await Promise.allSettled(orchestrators.map((o) => o.shutdown()));
     process.exit(0);
   };
 
-  process.on('SIGINT', () => shutdown('SIGINT'));
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => {
+    void shutdown('SIGINT');
+  });
+  process.on('SIGTERM', () => {
+    void shutdown('SIGTERM');
+  });
 }
 
 main().catch((err) => {

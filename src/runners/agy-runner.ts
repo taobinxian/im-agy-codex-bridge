@@ -22,7 +22,7 @@ export interface AgyRunResult {
   conversationId?: string;
 }
 
-interface AgyStreamEvent {
+export interface AgyStreamEvent {
   event?: string;
   conversation_id?: string;
   step_update?: {
@@ -48,6 +48,107 @@ interface AgyStreamEvent {
   response?: string;
   error?: string;
   message?: string;
+}
+
+export class AgyStreamAccumulator {
+  resolvedConvId: string | undefined;
+  streamedText = '';
+  lastResponseStepIndex: number | undefined;
+  finalResponse: string | undefined;
+  finalStatus: string | undefined;
+  finalError: string | undefined;
+
+  constructor(initialConvId?: string) {
+    this.resolvedConvId = initialConvId;
+  }
+
+  handleLine(rawLine: string, onProgress?: (update: RunnerProgress) => void): void {
+    const line = rawLine.trim();
+    if (!line.startsWith('{')) return;
+
+    let parsed: AgyStreamEvent;
+    try {
+      parsed = JSON.parse(line) as AgyStreamEvent;
+    } catch {
+      return;
+    }
+    this.handleEvent(parsed, onProgress);
+  }
+
+  handleEvent(parsed: AgyStreamEvent, onProgress?: (update: RunnerProgress) => void): void {
+    if (parsed.conversation_id) {
+      this.resolvedConvId = parsed.conversation_id;
+    }
+
+    if (parsed.event === 'step_update' && parsed.step_update) {
+      const step = parsed.step_update;
+      if (step.conversation_id) {
+        this.resolvedConvId = step.conversation_id;
+      }
+      if (step.step_type === 'tool') {
+        if (step.state === 'ACTIVE') {
+          const name = step.tool_name || step.tool_info?.name || 'tool';
+          onProgress?.({
+            statusLine: '正在执行工具...',
+            toolEvent: summarizeToolCall(name, step.tool_info?.parameters),
+          });
+        } else if (step.state === 'DONE') {
+          onProgress?.({ statusLine: '工具执行完成，继续分析中...' });
+        }
+      } else if (step.step_type === 'agent_response' && typeof step.text_delta === 'string') {
+        if (
+          this.streamedText.length > 0 &&
+          step.step_index !== undefined &&
+          this.lastResponseStepIndex !== undefined &&
+          step.step_index !== this.lastResponseStepIndex &&
+          !this.streamedText.endsWith('\n\n')
+        ) {
+          this.streamedText += '\n\n';
+        }
+        if (step.step_index !== undefined) {
+          this.lastResponseStepIndex = step.step_index;
+        }
+        this.streamedText += step.text_delta;
+        onProgress?.({
+          statusLine: '正在生成回复...',
+          partialText: this.streamedText,
+        });
+      } else if (
+        step.step_type === 'thinking' ||
+        (step.state === 'ACTIVE' && step.step_type !== 'user_input')
+      ) {
+        onProgress?.({ statusLine: '正在思考与规划...' });
+      }
+      return;
+    }
+
+    if (parsed.event === 'result' && parsed.result) {
+      if (parsed.result.conversation_id) {
+        this.resolvedConvId = parsed.result.conversation_id;
+      }
+      if (typeof parsed.result.response === 'string') {
+        this.finalResponse = parsed.result.response;
+      }
+      if (parsed.result.status) {
+        this.finalStatus = parsed.result.status;
+      }
+      if (parsed.result.error || parsed.result.message) {
+        this.finalError = parsed.result.error || parsed.result.message;
+      }
+      return;
+    }
+
+    // Compatibility fallback if CLI emits single-line json without event wrapper.
+    if (typeof parsed.response === 'string') {
+      this.finalResponse = parsed.response;
+    }
+    if (parsed.status) {
+      this.finalStatus = parsed.status;
+    }
+    if (parsed.error || parsed.message) {
+      this.finalError = parsed.error || parsed.message;
+    }
+  }
 }
 
 function summarizeToolCall(toolName: string, params?: Record<string, unknown>): string {
@@ -228,11 +329,7 @@ export class AgyRunner {
       args.push('--conversation', conversationId);
     }
 
-    let resolvedConvId = conversationId;
-    let streamedText = '';
-    let finalResponse: string | undefined;
-    let finalStatus: string | undefined;
-    let finalError: string | undefined;
+    const acc = new AgyStreamAccumulator(conversationId);
 
     const wallTimeoutMs =
       this.config.taskTimeoutSec > 0 ? (this.config.taskTimeoutSec + 30) * 1000 : 0;
@@ -242,65 +339,7 @@ export class AgyRunner {
       timeoutMs: wallTimeoutMs,
       idleTimeoutMs: this.config.idleTimeoutSec * 1000,
       signal,
-      onStdoutLine: (rawLine) => {
-        const line = rawLine.trim();
-        if (!line.startsWith('{')) return;
-
-        let parsed: AgyStreamEvent;
-        try {
-          parsed = JSON.parse(line) as AgyStreamEvent;
-        } catch {
-          return;
-        }
-
-        if (parsed.conversation_id) {
-          resolvedConvId = parsed.conversation_id;
-        }
-
-        if (parsed.event === 'step_update' && parsed.step_update) {
-          const step = parsed.step_update;
-          if (step.conversation_id) {
-            resolvedConvId = step.conversation_id;
-          }
-          if (step.step_type === 'tool' && step.state === 'ACTIVE') {
-            const name = step.tool_name || step.tool_info?.name || 'tool';
-            onProgress?.({
-              toolEvent: summarizeToolCall(name, step.tool_info?.parameters),
-            });
-          } else if (step.step_type === 'agent_response' && typeof step.text_delta === 'string') {
-            streamedText += step.text_delta;
-            onProgress?.({ partialText: streamedText });
-          }
-          return;
-        }
-
-        if (parsed.event === 'result' && parsed.result) {
-          if (parsed.result.conversation_id) {
-            resolvedConvId = parsed.result.conversation_id;
-          }
-          if (typeof parsed.result.response === 'string') {
-            finalResponse = parsed.result.response;
-          }
-          if (parsed.result.status) {
-            finalStatus = parsed.result.status;
-          }
-          if (parsed.result.error || parsed.result.message) {
-            finalError = parsed.result.error || parsed.result.message;
-          }
-          return;
-        }
-
-        // Compatibility fallback if CLI emits single-line json without event wrapper.
-        if (typeof parsed.response === 'string') {
-          finalResponse = parsed.response;
-        }
-        if (parsed.status) {
-          finalStatus = parsed.status;
-        }
-        if (parsed.error || parsed.message) {
-          finalError = parsed.error || parsed.message;
-        }
-      },
+      onStdoutLine: (rawLine) => acc.handleLine(rawLine, onProgress),
     });
 
     if (res.aborted || res.timedOut) {
@@ -313,8 +352,8 @@ export class AgyRunner {
       };
     }
 
-    const bestText = (finalResponse ?? streamedText).trim();
-    const statusOk = !finalStatus || finalStatus.toUpperCase() === 'SUCCESS';
+    const bestText = (acc.finalResponse ?? acc.streamedText).trim();
+    const statusOk = !acc.finalStatus || acc.finalStatus.toUpperCase() === 'SUCCESS';
 
     if (res.exitCode === 0 && statusOk && bestText) {
       return {
@@ -322,22 +361,22 @@ export class AgyRunner {
         aborted: false,
         timedOut: false,
         replyText: bestText,
-        conversationId: resolvedConvId,
+        conversationId: acc.resolvedConvId,
       };
     }
 
-    if (res.exitCode === 0 && statusOk && !finalError) {
+    if (res.exitCode === 0 && statusOk && !acc.finalError) {
       return {
         ok: true,
         aborted: false,
         timedOut: false,
         replyText: '（已完成，无文本输出）',
-        conversationId: resolvedConvId,
+        conversationId: acc.resolvedConvId,
       };
     }
 
     const detail =
-      finalError ||
+      acc.finalError ||
       res.stderr.trim() ||
       bestText ||
       res.stdout.trim() ||

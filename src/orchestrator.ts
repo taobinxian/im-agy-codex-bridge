@@ -44,10 +44,21 @@ export interface OrchestratorDeps {
   listProjects?: () => Promise<string[]>;
   dedupTtlMs?: number;
   progressPatchIntervalMs?: number;
+  maxProgressPatches?: number;
+  finalNewMessageAfterSec?: number;
+}
+
+interface ActiveTurnHandle {
+  bot: BotMessenger;
+  chatId: string;
+  progressMsgId?: string;
+  startedAt: number;
+  controller: AbortController;
 }
 
 const DEFAULT_DEDUP_TTL_MS = 10 * 60 * 1000;
-const DEFAULT_PROGRESS_PATCH_INTERVAL_MS = 1500;
+const DEFAULT_PROGRESS_PATCH_INTERVAL_MS = 3000;
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000;
 const MAX_STREAM_PREVIEW_CHARS = 6000;
 
 export class Orchestrator {
@@ -60,11 +71,15 @@ export class Orchestrator {
   private readonly listProjects: () => Promise<string[]>;
   private readonly dedupTtlMs: number;
   private readonly progressPatchIntervalMs: number;
+  private readonly maxProgressPatches: number;
+  private readonly finalNewMessageAfterSec: number;
 
   private readonly seenMessageIds = new Map<string, number>();
   private readonly queues = new Map<string, Promise<void>>();
   private readonly pendingCounts = new Map<string, number>();
   private readonly activeControllers = new Map<string, AbortController>();
+  private readonly activeTurns = new Map<string, ActiveTurnHandle>();
+  private shuttingDown = false;
 
   constructor(deps: OrchestratorDeps) {
     this.config = deps.config;
@@ -80,6 +95,10 @@ export class Orchestrator {
     this.dedupTtlMs = deps.dedupTtlMs ?? DEFAULT_DEDUP_TTL_MS;
     this.progressPatchIntervalMs =
       deps.progressPatchIntervalMs ?? DEFAULT_PROGRESS_PATCH_INTERVAL_MS;
+    this.maxProgressPatches =
+      deps.maxProgressPatches ?? (this.channel === 'telegram' ? 30 : 12);
+    this.finalNewMessageAfterSec =
+      deps.finalNewMessageAfterSec ?? (this.channel === 'telegram' ? 0 : 15);
   }
 
   getSessionKey(msg: Pick<IncomingMessage, 'channel' | 'chatId' | 'rootId' | 'threadId'>): string {
@@ -499,12 +518,23 @@ export class Orchestrator {
       console.warn(`[Orchestrator] Failed to send initial progress card:`, err);
     }
 
+    const turnId = `${activeKey}:${startedAt}:${Math.random().toString(36).slice(2, 8)}`;
+    this.activeTurns.set(turnId, {
+      bot,
+      chatId: params.chatId,
+      progressMsgId,
+      startedAt,
+      controller,
+    });
+
     const toolEvents: string[] = [];
     let statusLine = '';
     let partialText = '';
     let finished = false;
     let lastPatchAt = 0;
     let patchPending = false;
+    let progressPatchCount = 0;
+    let patchDisabled = false;
     let inFlightPatch: Promise<void> = Promise.resolve();
 
     const maxChunkChars = bot.maxChunkChars ?? 9000;
@@ -536,7 +566,10 @@ export class Orchestrator {
     };
 
     const flushProgressPatch = () => {
-      if (finished || !progressMsgId) return;
+      if (finished || !progressMsgId || patchDisabled || progressPatchCount >= this.maxProgressPatches) {
+        return;
+      }
+      progressPatchCount += 1;
       const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
       const body = renderLiveBody();
       const footer = `⏱️ 已耗时 ${elapsedSec}s · cwd: \`${cwdLabel}\` · 发送 \`/stop\` 可中断`;
@@ -544,15 +577,20 @@ export class Orchestrator {
       patchPending = false;
       const targetId = progressMsgId;
       inFlightPatch = inFlightPatch
-        .then(() => {
+        .then(async () => {
           if (finished) return;
-          return bot.updateMarkdownCard(targetId, body, { footer, template: 'wathet' });
+          const ok = await bot.updateMarkdownCard(targetId, body, { footer, template: 'wathet' });
+          if (!ok) {
+            patchDisabled = true;
+          }
         })
-        .catch(() => undefined);
+        .catch(() => {
+          patchDisabled = true;
+        });
     };
 
     const scheduleProgressPatch = (immediate = false) => {
-      if (finished || !progressMsgId) return;
+      if (finished || !progressMsgId || patchDisabled) return;
       const now = Date.now();
       if (immediate || now - lastPatchAt >= this.progressPatchIntervalMs) {
         flushProgressPatch();
@@ -563,7 +601,7 @@ export class Orchestrator {
 
     const heartbeat = setInterval(() => {
       if (finished) return;
-      if (patchPending || Date.now() - lastPatchAt >= 9500) {
+      if (patchPending || Date.now() - lastPatchAt >= DEFAULT_HEARTBEAT_INTERVAL_MS) {
         flushProgressPatch();
       }
     }, Math.min(this.progressPatchIntervalMs, 1000));
@@ -652,18 +690,31 @@ export class Orchestrator {
       const footer = `✅ 完成 · 耗时 ${elapsedSec}s · cwd: \`${cwdLabel}\``;
 
       const sentIds: string[] = [];
-      if (progressMsgId && chunks.length > 0) {
-        await bot.updateMarkdownCard(progressMsgId, chunks[0], {
+      const shouldSendFreshFinal = Boolean(
+        this.finalNewMessageAfterSec > 0 && elapsedSec >= this.finalNewMessageAfterSec,
+      );
+
+      if (progressMsgId && chunks.length > 0 && !shouldSendFreshFinal) {
+        const patched = await bot.updateMarkdownCard(progressMsgId, chunks[0], {
           footer: chunks.length === 1 ? footer : undefined,
           template: 'blue',
         });
-        sentIds.push(progressMsgId);
-        for (let i = 1; i < chunks.length; i += 1) {
-          const extraIds = await bot.sendMarkdownCard(params.chatId, chunks[i], {
-            footer: i === chunks.length - 1 ? footer : undefined,
+        if (patched) {
+          sentIds.push(progressMsgId);
+          for (let i = 1; i < chunks.length; i += 1) {
+            const extraIds = await bot.sendMarkdownCard(params.chatId, chunks[i], {
+              footer: i === chunks.length - 1 ? footer : undefined,
+              template: 'blue',
+            });
+            sentIds.push(...extraIds);
+          }
+        } else {
+          const fallbackIds = await bot.sendMarkdownCard(params.chatId, formattedMarkdown, {
+            replyToMessageId: params.replyToMessageId,
+            footer,
             template: 'blue',
           });
-          sentIds.push(...extraIds);
+          sentIds.push(...fallbackIds);
         }
       } else {
         const newIds = await bot.sendMarkdownCard(params.chatId, formattedMarkdown, {
@@ -672,6 +723,14 @@ export class Orchestrator {
           template: 'blue',
         });
         sentIds.push(...newIds);
+        if (progressMsgId) {
+          void bot
+            .updateMarkdownCard(progressMsgId, '✅ 执行完成，完整结果已发送至下方新消息。', {
+              footer: `⏱️ 耗时 ${elapsedSec}s · cwd: \`${cwdLabel}\``,
+              template: 'green',
+            })
+            .catch(() => undefined);
+        }
       }
       this.markSentMessageIds(sentIds);
 
@@ -736,17 +795,23 @@ export class Orchestrator {
       clearInterval(heartbeat);
       await inFlightPatch;
 
+      if (this.shuttingDown) {
+        return;
+      }
+
       const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
       const msgText = err instanceof Error ? err.message : String(err);
       const errCardText = `❌ **${bot.displayName} 执行出错**：\n\n\`\`\`text\n${msgText}\n\`\`\``;
       const errFooter = `❌ 失败 · 耗时 ${elapsedSec}s`;
 
-      if (progressMsgId) {
-        await bot.updateMarkdownCard(progressMsgId, errCardText, {
-          footer: errFooter,
-          template: 'red',
-        });
-      } else {
+      const patchedErr = progressMsgId
+        ? await bot.updateMarkdownCard(progressMsgId, errCardText, {
+            footer: errFooter,
+            template: 'red',
+          })
+        : false;
+
+      if (!patchedErr) {
         const sentIds = await bot.sendMarkdownCard(params.chatId, errCardText, {
           replyToMessageId: params.replyToMessageId,
           footer: errFooter,
@@ -757,6 +822,7 @@ export class Orchestrator {
     } finally {
       finished = true;
       clearInterval(heartbeat);
+      this.activeTurns.delete(turnId);
       const remaining = Math.max(0, (this.pendingCounts.get(activeKey) ?? 1) - 1);
       if (remaining === 0) {
         this.pendingCounts.delete(activeKey);
@@ -770,5 +836,42 @@ export class Orchestrator {
         await bot.removeReaction(params.replyToMessageId, reactionId);
       }
     }
+  }
+
+  async shutdown(reason = '桥接服务正在重启，当前任务已中断，请稍后重发。'): Promise<void> {
+    this.shuttingDown = true;
+    const turns = [...this.activeTurns.values()];
+    for (const turn of turns) {
+      turn.controller.abort();
+    }
+
+    await Promise.allSettled(
+      turns.map(async (turn) => {
+        const elapsedSec = Math.max(1, Math.round((Date.now() - turn.startedAt) / 1000));
+        const noticeText = `⚠️ ${reason}`;
+        const noticeFooter = `⏹️ 已中断 · 已耗时 ${elapsedSec}s`;
+        const task = (async () => {
+          const patched = turn.progressMsgId
+            ? await turn.bot.updateMarkdownCard(turn.progressMsgId, noticeText, {
+                footer: noticeFooter,
+                template: 'orange',
+              })
+            : false;
+          if (!patched) {
+            await turn.bot.sendMarkdownCard(turn.chatId, noticeText, {
+              footer: noticeFooter,
+              template: 'orange',
+            });
+          }
+        })();
+        await Promise.race([
+          task,
+          new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 3000);
+            t.unref();
+          }),
+        ]);
+      }),
+    );
   }
 }

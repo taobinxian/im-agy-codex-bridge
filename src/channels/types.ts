@@ -63,7 +63,7 @@ export interface BotMessenger {
     messageId: string,
     markdown: string,
     opts?: MarkdownCardOptions,
-  ): Promise<void>;
+  ): Promise<boolean>;
   sendLocalFile(
     chatId: string,
     rawPath: string,
