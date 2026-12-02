@@ -7,15 +7,19 @@ description: Setup, configure, verify, run as a background service, and troubles
 
 Run a local WebSocket dual-bot service that connects **Antigravity (`agy`)** and **Codex (`acpx codex`)** into Feishu/Lark group chats and direct messages with Card 2.0 live progress streaming, `[SEND_FILE]` / `[SEND_IMAGE]` uploads, and bounded bot-to-bot `@` relay.
 
-## 1. Locate the Bridge Directory
+## 1. Locate or Install the Bridge
 
-- When installed as an **Antigravity plugin**, the bridge source lives two levels above this skill (`../..` from `SKILL.md`).
-- When installed standalone via `skills add` or cloned manually, ask for or locate the cloned `feishu-agy-codex-bridge` repo (or clone `https://github.com/taobinxian/feishu-agy-codex-bridge.git`).
-- Run all `npm` and `scripts/*` commands from that repository root.
+- **Installed as an Antigravity plugin**: the runtime root sits two levels above this skill (`../..` from `SKILL.md`).
+- **Prebuilt Release bundle** (no `npm install` or `tsc` needed): download `feishu-agy-codex-bridge-latest.zip` from GitHub Releases and run `bash install.sh` (or `npm run setup` inside the extracted folder).
+- **One-command remote install**:
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/taobinxian/feishu-agy-codex-bridge/main/install.sh | bash
+  ```
+- Run all `npm` and `scripts/*` commands from the installed plugin/repo root.
 
 ## 2. Prerequisites
 
-Verify local Node (>=20) and agent CLIs before setup:
+Verify local Node (`>=20`) and agent CLIs:
 
 ```bash
 node -v
@@ -29,25 +33,23 @@ If `agy` or `acpx` is outside default `PATH`, set `AGY_BIN` / `ACPX_BIN` in `.en
 
 Follow this order strictly because Feishu rejects saving Long Connection mode unless an active WebSocket client is already connected:
 
-1. **Install dependencies and build**:
+1. **If cloned from source without prebuilt `dist/`**, build once:
    ```bash
    npm install && npm run build
    ```
-2. **Create `.env` from template**:
+   *(Skip this step if installed from a Release zip/tarball or `install.sh`.)*
+2. **Configure `.env` and verify bot tokens**:
+   Run the interactive wizard (writes `.env` at mode `600`, preserves existing keys, and checks both bots via Feishu API):
    ```bash
-   cp .env.example .env && chmod 600 .env
+   npm run setup
    ```
-   Fill `AGY_FEISHU_APP_ID`, `AGY_FEISHU_APP_SECRET`, `CODEX_FEISHU_APP_ID`, and `CODEX_FEISHU_APP_SECRET` (must be two distinct Feishu apps). See [references/feishu-setup.md](references/feishu-setup.md) for app creation and batch permission JSON.
-3. **Verify credentials and local binaries**:
+   Or copy `.env.example` to `.env`, fill `AGY_FEISHU_APP_ID`, `AGY_FEISHU_APP_SECRET`, `CODEX_FEISHU_APP_ID`, `CODEX_FEISHU_APP_SECRET`, and run `npm run check-bots`. See [references/feishu-setup.md](references/feishu-setup.md) for app creation and batch permission JSON.
+3. **Start the WebSocket bridge before saving Feishu Event Subscription**:
    ```bash
-   npm run check-bots
-   ```
-4. **Start the WebSocket bridge before saving Feishu Event Subscription**:
-   ```bash
-   npm run dev
+   npm start
    ```
    Keep it running while enabling **Long Connection** + `im.message.receive_v1` in both Feishu apps, then publish versions for both apps.
-5. **Create the collaboration group**:
+4. **Create the collaboration group**:
    ```bash
    npm run create-group
    ```
@@ -57,7 +59,7 @@ Follow this order strictly because Feishu rejects saving Long Connection mode un
 
 ### macOS (`launchd`)
 
-Install, rebuild, and load (or reload after code/config edits):
+Install/reload (automatically rebuilds if `src/` + `tsc` are present, or runs prebuilt `dist/index.js` directly):
 
 ```bash
 bash scripts/install-launchd.sh
@@ -94,7 +96,7 @@ Adapt `scripts/feishu-agy-codex-bridge.service.example` to `~/.config/systemd/us
 
 ## 6. Troubleshooting
 
-- **Feishu refuses to save Long Connection**: `npm run dev` (or `launchd`) is not running yet, or credentials in `.env` are wrong. Run `npm run check-bots` first.
+- **Feishu refuses to save Long Connection**: `npm start` (or `launchd`) is not running yet, or credentials in `.env` are wrong. Run `npm run check-bots` first.
 - **`code=99991672` on file upload**: Missing `im:resource` scope or app version was not republished after adding permissions.
 - **Error `230002` in DM (`p2p`)**: Only group chats support cross-bot `@` relay; `p2p` disables relay automatically because the other bot is not a member of the DM.
 - **Long tasks cut off**: Default `TASK_TIMEOUT_SEC=0` disables wall-clock limits and relies on `IDLE_TIMEOUT_SEC=900` (kills only after 15 minutes of zero stdout/stderr activity).

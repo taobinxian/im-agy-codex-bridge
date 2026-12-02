@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { loadConfig, type AppConfig, type BotId } from '../config.js';
+import { mergeEnvContent, parseEnvFile } from '../scripts/setup.js';
 import type {
   IncomingMessage,
   MarkdownCardOptions,
@@ -483,4 +484,32 @@ test('Orchestrator does not relay @Codex inside 1-on-1 p2p DM chats', async () =
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('parseEnvFile and mergeEnvContent preserve comments, update keys, quote spaces, and append new keys', () => {
+  const template = [
+    '# Bridge settings',
+    'AGY_FEISHU_APP_ID=',
+    'AGY_BOT_NAME=Antigravity',
+    'ALLOWED_CHAT_IDS=oc_existing',
+    '',
+  ].join('\n');
+
+  const merged = mergeEnvContent(template, {
+    AGY_FEISHU_APP_ID: 'cli_123',
+    AGY_BOT_NAME: 'My Antigravity Bot',
+    NEW_CUSTOM_KEY: 'value#1',
+  });
+
+  assert.ok(merged.includes('# Bridge settings'));
+  assert.ok(merged.includes('ALLOWED_CHAT_IDS=oc_existing'));
+  assert.ok(merged.includes('AGY_FEISHU_APP_ID=cli_123'));
+  assert.ok(merged.includes('AGY_BOT_NAME="My Antigravity Bot"'));
+  assert.ok(merged.includes('NEW_CUSTOM_KEY="value#1"'));
+
+  const parsed = parseEnvFile(merged);
+  assert.equal(parsed.get('AGY_FEISHU_APP_ID'), 'cli_123');
+  assert.equal(parsed.get('AGY_BOT_NAME'), 'My Antigravity Bot');
+  assert.equal(parsed.get('ALLOWED_CHAT_IDS'), 'oc_existing');
+  assert.equal(parsed.get('NEW_CUSTOM_KEY'), 'value#1');
 });

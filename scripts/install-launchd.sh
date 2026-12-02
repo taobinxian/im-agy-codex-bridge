@@ -29,7 +29,12 @@ SERVICE_PATH="${NODE_DIR}:/opt/homebrew/opt/node/bin:/opt/homebrew/bin:/usr/loca
 
 mkdir -p "${LOG_DIR}" "$HOME/Library/LaunchAgents"
 cd "${PROJECT_DIR}"
-npm run build
+if [[ -f "${PROJECT_DIR}/tsconfig.json" && -d "${PROJECT_DIR}/src" && -x "${PROJECT_DIR}/node_modules/.bin/tsc" ]]; then
+  npm run build
+elif [[ ! -f "${PROJECT_DIR}/dist/index.js" ]]; then
+  echo "Error: ${PROJECT_DIR}/dist/index.js not found. Run 'npm install && npm run build' or download a prebuilt release package." >&2
+  exit 1
+fi
 
 cat > "${PLIST_PATH}" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

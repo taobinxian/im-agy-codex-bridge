@@ -2,7 +2,7 @@
 
 [English](./README.md) | [飞书应用配置指南](./skills/feishu-agy-codex-bridge/references/feishu-setup.md) | [环境变量与安全参考](./skills/feishu-agy-codex-bridge/references/configuration.md)
 
-独立的本地飞书/Lark 双机器人 WebSocket 桥接服务（同时作为 Antigravity 插件与通用 Agent Skill 分发），将本机 **Antigravity (`agy` CLI)** 与 **OpenAI Codex (`acpx codex`)** 以两个独立机器人身份接入同一个飞书群聊或单聊窗口。
+飞书/Lark 双机器人 WebSocket 桥接服务（同时作为开箱即用的 Antigravity 插件与通用 Agent Skill 分发），将本机 **Antigravity (`agy` CLI)** 与 **OpenAI Codex (`acpx codex`)** 以两个独立机器人身份接入同一个飞书群聊或单聊窗口。
 
 ## 架构简图
 
@@ -27,27 +27,27 @@
 
 ## 安装方式
 
-### 方式一：作为独立 Node 服务使用
+前置环境：**Node.js >= 20**、本地 `agy` 与 `acpx` CLI。
+
+### 方式一：一行命令直接安装（推荐）
+
+自动拉取预编译插件包到 `~/.gemini/config/plugins/feishu-agy-codex-bridge`，若本机已安装 `agy` 会自动执行插件校验与启用，并引导进入交互式配置向导：
 
 ```bash
-git clone https://github.com/taobinxian/feishu-agy-codex-bridge.git
-cd feishu-agy-codex-bridge
-npm install
-npm run build
-cp .env.example .env && chmod 600 .env
+curl -fsSL https://raw.githubusercontent.com/taobinxian/feishu-agy-codex-bridge/main/install.sh | bash
 ```
 
-### 方式二：作为 Antigravity 插件安装
+### 方式二：下载 Release 预编译插件包（免 `npm install` 与编译）
 
-克隆到 Antigravity 插件目录（或为本地仓库创建软链接）：
-
-```bash
-git clone https://github.com/taobinxian/feishu-agy-codex-bridge.git ~/.gemini/config/plugins/feishu-agy-codex-bridge
-cd ~/.gemini/config/plugins/feishu-agy-codex-bridge
-npm install && npm run build
-```
-
-插件清单位于 [plugin.json](./plugin.json)，内置运维与排障 Skill。
+1. 前往 [GitHub Releases](https://github.com/taobinxian/feishu-agy-codex-bridge/releases/latest) 下载现成压缩包 `feishu-agy-codex-bridge-latest.zip`（已内置编译产物 `dist/` 与生产依赖）。
+2. 解压后直接运行安装脚本或交互式配置向导：
+   ```bash
+   bash install.sh
+   ```
+   或直接原地配置并启动：
+   ```bash
+   npm run setup
+   ```
 
 ### 方式三：作为通用 Agent Skill 安装
 
@@ -55,22 +55,29 @@ npm install && npm run build
 npx skills add taobinxian/feishu-agy-codex-bridge
 ```
 
+### 方式四：源码克隆开发
+
+```bash
+git clone https://github.com/taobinxian/feishu-agy-codex-bridge.git
+cd feishu-agy-codex-bridge
+npm install && npm run build
+npm run setup
+```
+
 ## 快速上手
 
 1. 按 [飞书应用配置指南](./skills/feishu-agy-codex-bridge/references/feishu-setup.md) 创建两个飞书企业自建应用并批量导入权限。
-2. 在 `.env` 中填入两个应用的 `App ID` 与 `App Secret`，运行连通性检查：
+2. 运行交互式配置向导（自动生成 `600` 权限 `.env` 并在线校验双机器人凭证）：
    ```bash
-   npm run check-bots
+   npm run setup
    ```
-3. 先启动本地长连接（飞书后台保存长连接配置前必须保持运行）：
-   ```bash
-   npm run dev
-   ```
-4. 在飞书后台为两个应用保存「使用长连接接收事件」、添加 `im.message.receive_v1` 并发布版本，然后执行一键建群：
+   *（也可手动 `cp .env.example .env` 填好后执行 `npm run check-bots`。）*
+3. 先启动桥接进程（`npm start`），保持运行后再到飞书后台为两个应用保存「使用长连接接收事件」、添加 `im.message.receive_v1` 并发布版本。
+4. 一键建群：
    ```bash
    npm run create-group
    ```
-5. 将输出的 `chat_id` 与本人 `union_id` 写入 `.env` 的 `ALLOWED_CHAT_IDS` 和 `ALLOWED_USER_UNION_IDS`。
+5. 将输出的 `chat_id` 与本人 `union_id` 写入 `.env` 的 `ALLOWED_CHAT_IDS` 和 `ALLOWED_USER_UNION_IDS`，然后安装后台常驻服务。
 
 ## 后台常驻
 
@@ -81,11 +88,12 @@ npx skills add taobinxian/feishu-agy-codex-bridge
   ```
 - **Linux (`systemd --user`)**：参考 [scripts/feishu-agy-codex-bridge.service.example](./scripts/feishu-agy-codex-bridge.service.example)。
 
-## 编译与单测
+## 开发与打包
 
 ```bash
-npm run build
-npm test
+npm run build         # 编译 TypeScript
+npm test              # 运行单元测试与编排测试
+npm run pack:plugin   # 在 release/ 下生成免编译可分发 .zip 与 .tar.gz
 ```
 
 ## 开源协议
