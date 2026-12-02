@@ -1,7 +1,7 @@
 {
   "name": "feishu-agy-codex-bridge",
-  "version": "1.0.0",
-  "description": "Standalone Feishu/Lark dual-bot WebSocket bridge, Antigravity plugin, and Agent Skill connecting Antigravity (agy) and OpenAI Codex (acpx)",
+  "version": "1.1.0",
+  "description": "Standalone multi-channel Feishu/Lark & Telegram dual-bot bridge, Antigravity plugin, and Agent Skill connecting Antigravity (agy) and OpenAI Codex (acpx)",
   "type": "module",
   "license": "MIT",
   "author": "taobinxian",
@@ -16,6 +16,7 @@
   "keywords": [
     "feishu",
     "lark",
+    "telegram",
     "antigravity",
     "codex",
     "acpx",

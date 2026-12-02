@@ -4,6 +4,7 @@ import { loadConfig } from './config.js';
 import { BotClient } from './feishu/bot-client.js';
 import { Orchestrator } from './orchestrator.js';
 import { StateStore } from './state.js';
+import { TelegramBotClient } from './telegram/bot-client.js';
 
 function assertBinaryAvailable(binPath: string, envVarName: string): void {
   if (!path.isAbsolute(binPath) || !fs.existsSync(binPath)) {
@@ -23,37 +24,87 @@ async function main(): Promise<void> {
   }
 
   const stateStore = new StateStore(config.stateFile, config.defaultCwd);
-  const clientOpts = { blockedPathPatterns: config.blockedPathPatterns };
-  const agyBot = new BotClient(config.agyBot, config.feishuDomain, clientOpts);
-  const codexBot = new BotClient(config.codexBot, config.feishuDomain, clientOpts);
+  const stopHandlers: Array<() => void> = [];
+  const startupLogs: string[] = [];
 
-  const [agyInfo, codexInfo] = await Promise.all([agyBot.init(), codexBot.init()]);
+  if (config.feishuEnabled) {
+    const clientOpts = { blockedPathPatterns: config.blockedPathPatterns };
+    const feishuAgy = new BotClient(config.agyBot, config.feishuDomain, clientOpts);
+    const feishuCodex = new BotClient(config.codexBot, config.feishuDomain, clientOpts);
+    const [agyInfo, codexInfo] = await Promise.all([feishuAgy.init(), feishuCodex.init()]);
 
-  const orchestrator = new Orchestrator({
-    config,
-    stateStore,
-    agyBot,
-    codexBot,
-  });
+    const feishuOrchestrator = new Orchestrator({
+      config,
+      stateStore,
+      agyBot: feishuAgy,
+      codexBot: feishuCodex,
+    });
 
-  await Promise.all([
-    agyBot.start((msg) => orchestrator.handleIncomingMessage(msg)),
-    codexBot.start((msg) => orchestrator.handleIncomingMessage(msg)),
-  ]);
+    await Promise.all([
+      feishuAgy.start((msg) => feishuOrchestrator.handleIncomingMessage(msg)),
+      feishuCodex.start((msg) => feishuOrchestrator.handleIncomingMessage(msg)),
+    ]);
+
+    stopHandlers.push(() => {
+      feishuAgy.stop();
+      feishuCodex.stop();
+    });
+    startupLogs.push(
+      `[Feishu/Lark] WebSocket 已启动`,
+      `- Antigravity Bot : ${feishuAgy.displayName} (open_id=${agyInfo.openId ?? 'unknown'})`,
+      `- Codex Bot       : ${feishuCodex.displayName} (open_id=${codexInfo.openId ?? 'unknown'})`,
+    );
+  }
+
+  if (config.telegramEnabled && config.telegram) {
+    const tgOpts = {
+      apiBaseUrl: config.telegram.apiBaseUrl,
+      proxyUrl: config.telegram.proxyUrl,
+      blockedPathPatterns: config.blockedPathPatterns,
+    };
+    const tgAgy = new TelegramBotClient(config.telegram.agyBot, tgOpts);
+    const tgCodex = new TelegramBotClient(config.telegram.codexBot, tgOpts);
+    const [tgAgyInfo, tgCodexInfo] = await Promise.all([tgAgy.init(), tgCodex.init()]);
+
+    const tgOrchestrator = new Orchestrator({
+      config,
+      stateStore,
+      agyBot: tgAgy,
+      codexBot: tgCodex,
+      progressPatchIntervalMs: 2500,
+    });
+
+    await Promise.all([
+      tgAgy.start((msg) => tgOrchestrator.handleIncomingMessage(msg)),
+      tgCodex.start((msg) => tgOrchestrator.handleIncomingMessage(msg)),
+    ]);
+
+    stopHandlers.push(() => {
+      tgAgy.stop();
+      tgCodex.stop();
+    });
+    startupLogs.push(
+      `[Telegram] Long Polling 已启动 (proxy=${config.telegram.proxyUrl ? 'configured' : 'direct'})`,
+      `- Antigravity Bot : ${tgAgy.displayName} (@${tgAgyInfo.username ?? 'unknown'}, id=${tgAgyInfo.userId ?? 'unknown'})`,
+      `- Codex Bot       : ${tgCodex.displayName} (@${tgCodexInfo.username ?? 'unknown'}, id=${tgCodexInfo.userId ?? 'unknown'})`,
+    );
+  }
 
   console.log('====================================================');
-  console.log('Feishu Antigravity × Codex Bridge 已启动 (WebSocket)');
-  console.log(`- Antigravity Bot : ${agyBot.displayName} (open_id=${agyInfo.openId ?? 'unknown'})`);
-  console.log(`- Codex Bot       : ${codexBot.displayName} (open_id=${codexInfo.openId ?? 'unknown'})`);
+  console.log('Antigravity × Codex Multi-Channel Bridge 已启动');
+  for (const line of startupLogs) {
+    console.log(line);
+  }
   console.log(`- Default CWD     : ${config.defaultCwd}`);
   console.log(`- Session Scope   : ${config.sessionScope}`);
   console.log(`- Max Bot Hops    : ${config.maxBotHops}`);
   console.log('====================================================');
 
   const shutdown = (signal: string) => {
-    console.log(`\nReceived ${signal}, shutting down WebSocket clients...`);
-    agyBot.stop();
-    codexBot.stop();
+    console.log(`\nReceived ${signal}, shutting down active channel clients...`);
+    for (const stop of stopHandlers) {
+      stop();
+    }
     process.exit(0);
   };
 

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import type { ChannelKind } from '../channels/types.js';
 import type { AppConfig } from '../config.js';
 import type { RecentMessage } from '../state.js';
 import { runChildProcess, type RunnerProgress } from './process-utils.js';
@@ -10,6 +11,7 @@ export interface CodexRunInput {
   prompt: string;
   senderName: string;
   senderRole: 'user' | 'agy';
+  channel?: ChannelKind;
   chatType?: 'p2p' | 'group';
   recentMessages: RecentMessage[];
   signal?: AbortSignal;
@@ -52,7 +54,10 @@ export function buildCodexSessionName(sessionKey: string, cwd: string, epoch: nu
 }
 
 export function buildCodexPrompt(input: CodexRunInput, config: AppConfig): string {
-  const agyName = config.agyBot.name;
+  const isTelegram = input.channel === 'telegram';
+  const agyName = isTelegram ? (config.telegram?.agyBot.name ?? config.agyBot.name) : config.agyBot.name;
+  const codexName = isTelegram ? (config.telegram?.codexBot.name ?? config.codexBot.name) : config.codexBot.name;
+  const channelLabel = isTelegram ? 'Telegram' : '飞书';
   const isDm = input.chatType === 'p2p';
   const recentBlock =
     input.recentMessages.length > 0
@@ -68,15 +73,25 @@ export function buildCodexPrompt(input: CodexRunInput, config: AppConfig): strin
       ? `本次任务由 @${agyName} 派发：任务完成后请在最终回复末尾加上 "@${agyName}"，并附带清晰的结果摘要、改动文件与验证输出，以便 ${agyName} 在群内验收并向用户汇报。`
       : `本次任务由群内用户直接派发：完成后直接向用户汇报结果即可，不需要在回复中添加 "@${agyName}"（除非你明确需要把结果交由 ${agyName} 接力处理）。`;
 
+  const displayRules = isTelegram
+    ? [
+        `[${channelLabel}展示与发文件规则]`,
+        `1. 你的回复会自动转为 Telegram HTML 渲染，请直接使用标准 Markdown（标题、代码块、列表、链接）。`,
+        `2. 若需向 Telegram 发送本地文件或图片，可在回复中单独一行输出 \`[SEND_FILE:/绝对路径/文件名]\` 或 \`[SEND_IMAGE:/绝对路径/图片]\`。`,
+      ]
+    : [
+        `[飞书展示与发文件规则]`,
+        `1. 你的回复会以飞书卡片 Markdown (Card 2.0) 渲染，请直接使用标准 Markdown（标题、表格、代码块、列表）。`,
+        `2. 若需向飞书群发送本地文件或图片，可在回复中单独一行输出 \`[SEND_FILE:/绝对路径/文件名]\` 或 \`[SEND_IMAGE:/绝对路径/图片]\`。`,
+      ];
+
   return [
-    isDm ? `[飞书单聊任务]` : `[飞书协作群任务]`,
-    `你的身份: ${config.codexBot.name} (OpenAI Codex 编程执行体)`,
+    isDm ? `[${channelLabel}单聊任务]` : `[${channelLabel}协作群任务]`,
+    `你的身份: ${codexName} (OpenAI Codex 编程执行体)`,
     `当前工作目录 (cwd): ${input.cwd}`,
     `派发人: ${input.senderName}`,
     ``,
-    `[飞书展示与发文件规则]`,
-    `1. 你的回复会以飞书卡片 Markdown (Card 2.0) 渲染，请直接使用标准 Markdown（标题、表格、代码块、列表）。`,
-    `2. 若需向飞书群发送本地文件或图片，可在回复中单独一行输出 \`[SEND_FILE:/绝对路径/文件名]\` 或 \`[SEND_IMAGE:/绝对路径/图片]\`。`,
+    ...displayRules,
     ``,
     `[汇报规则]`,
     handoffInstruction,

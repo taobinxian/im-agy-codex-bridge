@@ -1,4 +1,5 @@
 import path from 'node:path';
+import type { ChannelKind } from '../channels/types.js';
 import type { AppConfig } from '../config.js';
 import type { RecentMessage } from '../state.js';
 import { runChildProcess, type RunnerProgress } from './process-utils.js';
@@ -8,6 +9,7 @@ export interface AgyRunInput {
   prompt: string;
   senderName: string;
   senderRole: 'user' | 'codex';
+  channel?: ChannelKind;
   chatType?: 'p2p' | 'group';
   conversationId?: string;
   recentMessages: RecentMessage[];
@@ -66,7 +68,10 @@ function summarizeToolCall(toolName: string, params?: Record<string, unknown>): 
 }
 
 export function buildAgyPrompt(input: AgyRunInput, config: AppConfig): string {
-  const codexName = config.codexBot.name;
+  const isTelegram = input.channel === 'telegram';
+  const agyName = isTelegram ? (config.telegram?.agyBot.name ?? config.agyBot.name) : config.agyBot.name;
+  const codexName = isTelegram ? (config.telegram?.codexBot.name ?? config.codexBot.name) : config.codexBot.name;
+  const channelLabel = isTelegram ? 'Telegram' : '飞书';
   const isDm = input.chatType === 'p2p';
   const recentBlock =
     input.recentMessages.length > 0
@@ -79,24 +84,34 @@ export function buildAgyPrompt(input: AgyRunInput, config: AppConfig): string {
   const collaborationSection = isDm
     ? [
         `[会话说明]`,
-        `当前为飞书单聊窗口，@${codexName} 不在此单聊中；请直接独立完成并回复用户，不要在回复中通过 @${codexName} 派发群内接力任务。`,
+        `当前为${channelLabel}单聊窗口，@${codexName} 不在此单聊中；请直接独立完成并回复用户，不要在回复中通过 @${codexName} 派发群内接力任务。`,
       ]
     : [
         `[协作规范]`,
-        `1. 如果需要把编码、修 Bug、跑测试或提 MR/PR 等任务交给群里的 Codex，请在你的回复中明确写出 "@${codexName} <清晰的任务目标、相关文件/验收标准>"，桥接器会自动转换成飞书真 @ 并唤醒 Codex 在群里执行和回报。`,
+        `1. 如果需要把编码、修 Bug、跑测试或提 MR/PR 等任务交给群里的 Codex，请在你的回复中明确写出 "@${codexName} <清晰的任务目标、相关文件/验收标准>"，桥接器会自动转换成${channelLabel} @ 并唤醒 Codex 在群里执行和回报。`,
         `2. 除非你确实要立即触发 Codex 执行，否则不要在回复中随口写出 "@${codexName}"（若只是提及名词请写“Codex”而不要加 @）。`,
-        `3. 当在群里与用户协作时，优先通过 @${codexName} 在飞书群中公开派发任务，让用户能实时看到协同过程，而不是私下静默调用 acpx。`,
+        `3. 当在群里与用户协作时，优先通过 @${codexName} 在${channelLabel}群中公开派发任务，让用户能实时看到协同过程，而不是私下静默调用 acpx。`,
+      ];
+
+  const displayRules = isTelegram
+    ? [
+        `[${channelLabel}消息展示与发文件能力]`,
+        `1. 你的回复会自动转为 Telegram HTML 渲染，支持标题、加粗、列表、行内代码、代码块和链接，请直接使用标准 Markdown。`,
+        `2. 如果用户要查看本地文件或图片（例如 .html、.md、.pdf、.png 等），请在回复中单独一行输出指令 \`[SEND_FILE:/绝对路径/文件名]\`（或 \`[SEND_IMAGE:/绝对路径/图片]\`），桥接器会自动上传并直接发到 Telegram 聊天中。`,
+      ]
+    : [
+        `[飞书消息展示与发文件能力]`,
+        `1. 你的回复会以飞书卡片 Markdown (Card 2.0) 渲染，支持标题、加粗、列表、表格、代码块和链接，请直接使用标准 Markdown。`,
+        `2. 如果用户要查看本地文件或图片（例如 .html、.md、.pdf、.png 等），请在回复中单独一行输出指令 \`[SEND_FILE:/绝对路径/文件名]\`（或 \`[SEND_IMAGE:/绝对路径/图片]\`），桥接器会自动上传并直接发到飞书群里作为附件。`,
       ];
 
   return [
-    isDm ? `[飞书单聊上下文]` : `[飞书协作群上下文]`,
-    `你的身份: ${config.agyBot.name} (Antigravity 协调者与主助手)`,
+    isDm ? `[${channelLabel}单聊上下文]` : `[${channelLabel}协作群上下文]`,
+    `你的身份: ${agyName} (Antigravity 协调者与主助手)`,
     ...(isDm ? [] : [`同群协作者: @${codexName} (OpenAI Codex 编程执行体，也可由你通过 @${codexName} 派发代码/工程任务)`]),
     `当前工作目录 (cwd): ${input.cwd}`,
     ``,
-    `[飞书消息展示与发文件能力]`,
-    `1. 你的回复会以飞书卡片 Markdown (Card 2.0) 渲染，支持标题、加粗、列表、表格、代码块和链接，请直接使用标准 Markdown。`,
-    `2. 如果用户要查看本地文件或图片（例如 .html、.md、.pdf、.png 等），请在回复中单独一行输出指令 \`[SEND_FILE:/绝对路径/文件名]\`（或 \`[SEND_IMAGE:/绝对路径/图片]\`），桥接器会自动上传并直接发到飞书群里作为附件。`,
+    ...displayRules,
     ``,
     ...collaborationSection,
     ``,

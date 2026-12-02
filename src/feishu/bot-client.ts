@@ -1,52 +1,33 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import * as lark from '@larksuiteoapi/node-sdk';
+import type {
+  BotMessenger,
+  IncomingMention,
+  IncomingMessage,
+  MarkdownCardOptions,
+  SendLocalFileResult,
+  SendMarkdownCardOptions,
+} from '../channels/types.js';
 import type { BotAppConfig, BotId, FeishuDomain } from '../config.js';
-import { chunkMessage, validateSendableFilePath } from '../mentions.js';
+import {
+  chunkMessage,
+  formatFeishuCardAtMentions,
+  validateSendableFilePath,
+  type AtReplacement,
+} from '../mentions.js';
 
-export interface IncomingMention {
-  key: string;
-  openId?: string;
-  name: string;
-}
-
-export interface IncomingMessage {
-  botId: BotId;
-  messageId: string;
-  chatId: string;
-  chatType: 'p2p' | 'group';
-  rootId?: string;
-  parentId?: string;
-  threadId?: string;
-  senderType: string;
-  senderOpenId?: string;
-  senderUnionId?: string;
-  senderUserId?: string;
-  messageType: string;
-  text: string;
-  mentionedSelf: boolean;
-  mentions: IncomingMention[];
-}
+export type {
+  IncomingMention,
+  IncomingMessage,
+  MarkdownCardOptions,
+  SendLocalFileResult,
+  SendMarkdownCardOptions,
+};
 
 export interface FeishuBotInfo {
   openId?: string;
   appName?: string;
-}
-
-export interface MarkdownCardOptions {
-  title?: string;
-  template?: 'blue' | 'wathet' | 'turquoise' | 'green' | 'yellow' | 'orange' | 'red' | 'grey' | 'indigo';
-  footer?: string;
-}
-
-export interface SendMarkdownCardOptions extends MarkdownCardOptions {
-  replyToMessageId?: string;
-}
-
-export interface SendLocalFileResult {
-  ok: boolean;
-  messageId?: string;
-  error?: string;
 }
 
 interface RawReceiveEvent {
@@ -201,8 +182,10 @@ export function extractMessageText(messageType: string, rawContent: string): str
   return '';
 }
 
-export class BotClient {
+export class BotClient implements BotMessenger {
   readonly id: BotId;
+  readonly channel = 'feishu' as const;
+  readonly maxChunkChars = 9000;
   readonly config: BotAppConfig;
   readonly domain: FeishuDomain;
   readonly client: lark.Client;
@@ -236,6 +219,10 @@ export class BotClient {
 
   get displayName(): string {
     return this.resolvedName;
+  }
+
+  formatAtMentions(text: string, replacements: AtReplacement[]): string {
+    return formatFeishuCardAtMentions(text, replacements);
   }
 
   async init(): Promise<FeishuBotInfo> {

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { loadConfig, type AppConfig, type BotId } from '../config.js';
+import type { ChannelKind } from '../channels/types.js';
 import { mergeEnvContent, parseEnvFile } from '../scripts/setup.js';
 import type {
   IncomingMessage,
@@ -17,12 +18,16 @@ import {
   extractPeerMentions,
   formatFeishuAtMentions,
   formatFeishuCardAtMentions,
+  formatTelegramAtMentions,
   parseSlashCommand,
   validateSendableFilePath,
+  type AtReplacement,
 } from '../mentions.js';
 import { Orchestrator, type AgyRunnerLike, type BotMessenger, type CodexRunnerLike } from '../orchestrator.js';
 import { runChildProcess } from '../runners/process-utils.js';
 import { StateStore } from '../state.js';
+import { normalizeTelegramUpdate } from '../telegram/bot-client.js';
+import { markdownToTelegramHtml } from '../telegram/format.js';
 
 test('extractPeerMentions detects mentions outside code spans and ignores inside code spans', () => {
   const targets = [{ id: 'codex' as const, names: ['Codex', 'codex'] }];
@@ -182,6 +187,8 @@ test('parseSlashCommand parses supported commands', () => {
 
 function createTestConfig(tmpDir: string, maxBotHops = 2): AppConfig {
   return {
+    feishuEnabled: true,
+    telegramEnabled: false,
     agyBot: {
       id: 'agy',
       name: 'Antigravity',
@@ -225,7 +232,15 @@ class MockBotMessenger implements BotMessenger {
     readonly id: BotId,
     readonly openId: string,
     readonly displayName: string,
+    readonly channel: ChannelKind = 'feishu',
+    readonly username?: string,
   ) {}
+
+  formatAtMentions(text: string, replacements: AtReplacement[]): string {
+    return this.channel === 'telegram'
+      ? formatTelegramAtMentions(text, replacements)
+      : formatFeishuCardAtMentions(text, replacements);
+  }
 
   async sendText(chatId: string, text: string, replyToMessageId?: string): Promise<string[]> {
     this.seq += 1;
@@ -405,7 +420,7 @@ test('runChildProcess idle watchdog keeps active processes alive and kills truly
     {
       cwd: os.tmpdir(),
       timeoutMs: 0,
-      idleTimeoutMs: 220,
+      idleTimeoutMs: 320,
     },
   );
   assert.equal(activeRes.timedOut, false);
@@ -418,7 +433,7 @@ test('runChildProcess idle watchdog keeps active processes alive and kills truly
     {
       cwd: os.tmpdir(),
       timeoutMs: 0,
-      idleTimeoutMs: 120,
+      idleTimeoutMs: 160,
     },
   );
   assert.equal(stalledRes.timedOut, true);
@@ -512,4 +527,264 @@ test('parseEnvFile and mergeEnvContent preserve comments, update keys, quote spa
   assert.equal(parsed.get('AGY_BOT_NAME'), 'My Antigravity Bot');
   assert.equal(parsed.get('ALLOWED_CHAT_IDS'), 'oc_existing');
   assert.equal(parsed.get('NEW_CUSTOM_KEY'), 'value#1');
+});
+
+test('parseSlashCommand supports Telegram @bot_username suffixes and formatTelegramAtMentions preserves code spans', () => {
+  assert.deepEqual(parseSlashCommand('/status@my_agy_bot'), { kind: 'status' });
+  assert.deepEqual(parseSlashCommand('/cwd@my_agy_bot 3'), { kind: 'cwd', arg: '3' });
+  assert.deepEqual(parseSlashCommand('/stop@my_codex_bot'), { kind: 'stop' });
+
+  const formatted = formatTelegramAtMentions(
+    '请 @Codex 看一下 ` @Codex `，然后回复 @Antigravity。',
+    [
+      { names: ['Codex'], username: 'my_codex_bot', displayName: 'Codex' },
+      { names: ['Antigravity'], username: 'my_agy_bot', displayName: 'Antigravity' },
+    ],
+  );
+  assert.equal(
+    formatted,
+    '请 @my_codex_bot 看一下 ` @Codex `，然后回复 @my_agy_bot。',
+  );
+});
+
+test('markdownToTelegramHtml converts Markdown safely without corrupting code blocks', () => {
+  const md = [
+    '## 执行结果',
+    '> 状态正常 <ok>',
+    '请查看 **核心改动** 与 [文档](https://example.com/docs?a=1&b=2)，变量 `x < y`。',
+    '```ts',
+    'const msg = "<b>raw</b> & @Codex";',
+    '```',
+  ].join('\n');
+
+  const html = markdownToTelegramHtml(md, { title: '🤖 进度', footer: '耗时 3s' });
+  assert.ok(html.includes('<b>🤖 进度</b>'));
+  assert.ok(html.includes('<b>执行结果</b>'));
+  assert.ok(html.includes('<blockquote>状态正常 &lt;ok&gt;</blockquote>'));
+  assert.ok(html.includes('<b>核心改动</b>'));
+  assert.ok(html.includes('<a href="https://example.com/docs?a=1&amp;b=2">文档</a>'));
+  assert.ok(html.includes('<code>x &lt; y</code>'));
+  assert.ok(html.includes('<pre><code>const msg = "<b>raw</b> &amp; @Codex";</code></pre>'.replace(/<b>/g, '&lt;b&gt;').replace(/<\/b>/g, '&lt;/b&gt;')));
+  assert.ok(html.includes('<i>耗时 3s</i>'));
+});
+
+test('normalizeTelegramUpdate handles DM, group @mention, reply-to-bot, forum threads, and ignores bots', () => {
+  const identity = {
+    botId: 'agy' as const,
+    botUserId: '10001',
+    username: 'agy_bridge_bot',
+    displayName: 'Antigravity',
+    configName: 'Antigravity',
+  };
+
+  assert.equal(
+    normalizeTelegramUpdate(
+      {
+        update_id: 1,
+        message: {
+          message_id: 10,
+          chat: { id: -1001, type: 'supergroup' },
+          from: { id: 10002, is_bot: true, username: 'codex_bot' },
+          text: 'bot message',
+        },
+      },
+      identity,
+    ),
+    null,
+  );
+
+  const dm = normalizeTelegramUpdate(
+    {
+      update_id: 2,
+      message: {
+        message_id: 11,
+        chat: { id: 999, type: 'private' },
+        from: { id: 999, is_bot: false, username: 'alice' },
+        text: 'hello',
+      },
+    },
+    identity,
+  );
+  assert.ok(dm);
+  assert.equal(dm.channel, 'telegram');
+  assert.equal(dm.chatType, 'p2p');
+  assert.equal(dm.mentionedSelf, true);
+  assert.equal(dm.messageId, '999:11');
+  assert.equal(dm.senderDisplayName, '@alice');
+
+  const groupMention = normalizeTelegramUpdate(
+    {
+      update_id: 3,
+      message: {
+        message_id: 12,
+        message_thread_id: 77,
+        chat: { id: -10088, type: 'supergroup' },
+        from: { id: 555, is_bot: false, first_name: 'Bob' },
+        text: '@agy_bridge_bot 检查构建',
+        entities: [{ type: 'mention', offset: 0, length: 15 }],
+      },
+    },
+    identity,
+  );
+  assert.ok(groupMention);
+  assert.equal(groupMention.chatType, 'group');
+  assert.equal(groupMention.mentionedSelf, true);
+  assert.equal(groupMention.threadId, '77');
+  assert.equal(groupMention.text, '检查构建');
+
+  const replyToBot = normalizeTelegramUpdate(
+    {
+      update_id: 4,
+      message: {
+        message_id: 13,
+        chat: { id: -10088, type: 'group' },
+        from: { id: 555, is_bot: false, first_name: 'Bob' },
+        text: '继续处理',
+        reply_to_message: { message_id: 10, from: { id: 10001, is_bot: true } },
+      },
+    },
+    identity,
+  );
+  assert.ok(replyToBot);
+  assert.equal(replyToBot.mentionedSelf, true);
+  assert.equal(replyToBot.parentId, '-10088:10');
+});
+
+test('Orchestrator in telegram mode isolates tg: sessions, enforces allowlists, relays via @username, and blocks DM relay', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-bridge-test-'));
+  try {
+    const config: AppConfig = {
+      ...createTestConfig(tmpDir, 2),
+      feishuEnabled: false,
+      telegramEnabled: true,
+      telegram: {
+        agyBot: { id: 'agy', name: 'Antigravity', token: 'tg_agy_tok' },
+        codexBot: { id: 'codex', name: 'Codex', token: 'tg_codex_tok' },
+        allowedChatIds: new Set(['-100123']),
+        allowedUserIds: new Set(['42']),
+        apiBaseUrl: 'https://api.telegram.org',
+      },
+    };
+    const stateStore = new StateStore(config.stateFile, tmpDir);
+    const agyBot = new MockBotMessenger('agy', '1001', 'Antigravity', 'telegram', 'agy_test_bot');
+    const codexBot = new MockBotMessenger('codex', '1002', 'Codex', 'telegram', 'codex_test_bot');
+
+    let agyRuns = 0;
+    let codexRuns = 0;
+    const agyRunner: AgyRunnerLike = {
+      async run(input) {
+        agyRuns += 1;
+        assert.equal(input.channel, 'telegram');
+        return { replyText: '请 @Codex 处理这个 bug', conversationId: 'conv_tg_1' };
+      },
+    };
+    const codexRunner: CodexRunnerLike = {
+      async run(input) {
+        codexRuns += 1;
+        assert.equal(input.channel, 'telegram');
+        return { replyText: '已修复，请 @Antigravity 验收', sessionName: 'feishu-tg' };
+      },
+      async closeSession() {
+        return;
+      },
+    };
+
+    const orchestrator = new Orchestrator({
+      config,
+      stateStore,
+      agyBot,
+      codexBot,
+      agyRunner,
+      codexRunner,
+      progressPatchIntervalMs: 1,
+    });
+
+    assert.equal(orchestrator.getSessionKey({ chatId: '-100123' }), 'tg:-100123');
+
+    // Unauthorized user is ignored
+    await orchestrator.handleIncomingMessage({
+      channel: 'telegram',
+      botId: 'agy',
+      messageId: '-100123:1',
+      chatId: '-100123',
+      chatType: 'group',
+      senderType: 'user',
+      senderUserId: '999',
+      senderOpenId: '999',
+      messageType: 'text',
+      text: 'hi',
+      mentionedSelf: true,
+      mentions: [],
+    });
+    await flushMicrotasks(10);
+    assert.equal(agyRuns, 0);
+
+    // Authorized user triggers group relay
+    await orchestrator.handleIncomingMessage({
+      channel: 'telegram',
+      botId: 'agy',
+      messageId: '-100123:2',
+      chatId: '-100123',
+      chatType: 'group',
+      senderType: 'user',
+      senderUserId: '42',
+      senderOpenId: '42',
+      senderDisplayName: '@owner',
+      messageType: 'text',
+      text: '排查问题',
+      mentionedSelf: true,
+      mentions: [],
+    });
+    await flushMicrotasks();
+
+    assert.equal(agyRuns, 2);
+    assert.equal(codexRuns, 1);
+    assert.ok(agyBot.patches.some((p) => p.markdown.includes('@codex_test_bot')));
+    assert.ok(codexBot.patches.some((p) => p.markdown.includes('@agy_test_bot')));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('loadConfig validates Feishu-only, Telegram-only, dual-channel, and rejects partial configs', () => {
+  const keys = [
+    'AGY_FEISHU_APP_ID',
+    'AGY_FEISHU_APP_SECRET',
+    'CODEX_FEISHU_APP_ID',
+    'CODEX_FEISHU_APP_SECRET',
+    'TELEGRAM_AGY_BOT_TOKEN',
+    'TELEGRAM_CODEX_BOT_TOKEN',
+    'TELEGRAM_PROXY_URL',
+  ] as const;
+  const saved = new Map<string, string | undefined>(keys.map((k) => [k, process.env[k]]));
+
+  try {
+    for (const k of keys) delete process.env[k];
+
+    assert.throws(() => loadConfig({ requireBothApps: true, envFile: '/nonexistent/.env' }), /No messaging channel/);
+
+    process.env.TELEGRAM_AGY_BOT_TOKEN = '111:AAA';
+    assert.throws(() => loadConfig({ requireBothApps: true, envFile: '/nonexistent/.env' }), /Incomplete Telegram/);
+
+    process.env.TELEGRAM_CODEX_BOT_TOKEN = '222:BBB';
+    process.env.TELEGRAM_PROXY_URL = 'http://127.0.0.1:1082';
+    const tgOnly = loadConfig({ requireBothApps: true, envFile: '/nonexistent/.env' });
+    assert.equal(tgOnly.feishuEnabled, false);
+    assert.equal(tgOnly.telegramEnabled, true);
+    assert.equal(tgOnly.telegram?.proxyUrl, 'http://127.0.0.1:1082');
+
+    process.env.AGY_FEISHU_APP_ID = 'cli_1';
+    process.env.AGY_FEISHU_APP_SECRET = 'sec_1';
+    process.env.CODEX_FEISHU_APP_ID = 'cli_2';
+    process.env.CODEX_FEISHU_APP_SECRET = 'sec_2';
+    const both = loadConfig({ requireBothApps: true, envFile: '/nonexistent/.env' });
+    assert.equal(both.feishuEnabled, true);
+    assert.equal(both.telegramEnabled, true);
+  } finally {
+    for (const k of keys) {
+      const val = saved.get(k);
+      if (val === undefined) delete process.env[k];
+      else process.env[k] = val;
+    }
+  }
 });

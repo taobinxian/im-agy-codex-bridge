@@ -15,7 +15,8 @@ export interface PeerMentionResult {
 
 export interface AtReplacement {
   names: string[];
-  openId: string;
+  openId?: string;
+  username?: string;
   displayName: string;
 }
 
@@ -171,6 +172,27 @@ export function formatFeishuCardAtMentions(text: string, replacements: AtReplace
         const regex = buildMentionRegex(item.names);
         if (!regex) continue;
         out = out.replace(regex, `$1<at id="${item.openId}"></at>`);
+      }
+      return out;
+    })
+    .join('');
+}
+
+/**
+ * Converts @BotName mentions outside code spans into Telegram @username (or @DisplayName) mentions.
+ */
+export function formatTelegramAtMentions(text: string, replacements: AtReplacement[]): string {
+  const segments = splitCodeSpans(text);
+  return segments
+    .map((seg) => {
+      if (seg.isCode) return seg.text;
+      let out = seg.text;
+      for (const item of replacements) {
+        const handle = item.username?.replace(/^@+/, '') || item.displayName;
+        if (!handle) continue;
+        const regex = buildMentionRegex(item.names);
+        if (!regex) continue;
+        out = out.replace(regex, `$1@${handle}`);
       }
       return out;
     })
@@ -353,14 +375,15 @@ export function chunkMessage(text: string, maxChars = 9000): string[] {
 }
 
 /**
- * Parses group/DM slash commands.
+ * Parses group/DM slash commands, stripping optional Telegram @bot_username suffix.
  */
 export function parseSlashCommand(text: string): SlashCommand | null {
   const normalized = text.trim();
   if (!normalized.startsWith('/')) return null;
 
   const firstSpace = normalized.search(/\s/);
-  const cmd = (firstSpace === -1 ? normalized : normalized.slice(0, firstSpace)).toLowerCase();
+  const rawCmd = (firstSpace === -1 ? normalized : normalized.slice(0, firstSpace)).toLowerCase();
+  const cmd = rawCmd.replace(/@[a-z0-9_]+$/i, '');
   const arg = firstSpace === -1 ? '' : normalized.slice(firstSpace + 1).trim();
 
   switch (cmd) {

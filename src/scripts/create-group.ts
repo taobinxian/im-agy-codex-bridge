@@ -69,7 +69,7 @@ async function resolveOwnerId(
 }
 
 async function main(): Promise<void> {
-  const config = loadConfig({ requireBothApps: true });
+  const config = loadConfig({ requireBothApps: true, requireChannel: 'feishu' });
   const agyBot = new BotClient(config.agyBot, config.feishuDomain);
   const codexBot = new BotClient(config.codexBot, config.feishuDomain);
 

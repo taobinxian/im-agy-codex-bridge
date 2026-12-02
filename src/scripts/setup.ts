@@ -7,6 +7,7 @@ import { stdin as input, stdout as output } from 'node:process';
 import { fileURLToPath } from 'node:url';
 import type { FeishuDomain } from '../config.js';
 import { BotClient } from '../feishu/bot-client.js';
+import { TelegramBotClient } from '../telegram/bot-client.js';
 
 export function parseEnvFile(content: string): Map<string, string> {
   const result = new Map<string, string>();
@@ -167,66 +168,147 @@ async function runSetupWizard(): Promise<void> {
     }
   };
 
-  let updates: Record<string, string>;
-  let selectedDomain: FeishuDomain;
+  let updates: Record<string, string> = {};
+  let selectedDomain: FeishuDomain = 'feishu';
   try {
-    const domainRaw = (
-      await ask('Feishu domain (feishu | lark)', existing.get('FEISHU_DOMAIN') || 'feishu')
-    ).toLowerCase();
-    selectedDomain = domainRaw === 'lark' ? 'lark' : 'feishu';
+    const hasFeishuExisting = Boolean(
+      existing.get('AGY_FEISHU_APP_ID') && existing.get('CODEX_FEISHU_APP_ID'),
+    );
+    const hasTgExisting = Boolean(
+      existing.get('TELEGRAM_AGY_BOT_TOKEN') && existing.get('TELEGRAM_CODEX_BOT_TOKEN'),
+    );
+    const defaultChannelChoice =
+      hasFeishuExisting && hasTgExisting ? '3' : hasTgExisting ? '2' : '1';
 
-    const agyAppId = await ask(
-      'Antigravity Feishu App ID',
-      existing.get('AGY_FEISHU_APP_ID') || '',
-      { required: true },
-    );
-    const agyAppSecret = await ask(
-      'Antigravity Feishu App Secret',
-      existing.get('AGY_FEISHU_APP_SECRET') || '',
-      { required: true, maskDefault: true },
-    );
-    const agyBotName = await ask(
-      'Antigravity Bot Display Name',
-      existing.get('AGY_BOT_NAME') || 'Antigravity',
-    );
+    console.log('Select messaging channels to configure:');
+    console.log('  [1] Feishu / Lark only');
+    console.log('  [2] Telegram only');
+    console.log('  [3] Both Feishu / Lark + Telegram');
+    const channelChoice = await ask('Channel selection [1-3]', defaultChannelChoice);
+    const enableFeishu = channelChoice === '1' || channelChoice === '3';
+    const enableTelegram = channelChoice === '2' || channelChoice === '3';
 
-    let codexAppId = '';
-    while (true) {
-      codexAppId = await ask(
-        'Codex Feishu App ID',
-        existing.get('CODEX_FEISHU_APP_ID') || '',
+    if (enableFeishu) {
+      console.log('\n--- Feishu / Lark Configuration ---');
+      const domainRaw = (
+        await ask('Feishu domain (feishu | lark)', existing.get('FEISHU_DOMAIN') || 'feishu')
+      ).toLowerCase();
+      selectedDomain = domainRaw === 'lark' ? 'lark' : 'feishu';
+
+      const agyAppId = await ask(
+        'Antigravity Feishu App ID',
+        existing.get('AGY_FEISHU_APP_ID') || '',
         { required: true },
       );
-      if (codexAppId === agyAppId) {
-        console.log('  -> Codex App ID must be distinct from Antigravity App ID.');
-        continue;
+      const agyAppSecret = await ask(
+        'Antigravity Feishu App Secret',
+        existing.get('AGY_FEISHU_APP_SECRET') || '',
+        { required: true, maskDefault: true },
+      );
+      const agyBotName = await ask(
+        'Antigravity Bot Display Name',
+        existing.get('AGY_BOT_NAME') || 'Antigravity',
+      );
+
+      let codexAppId = '';
+      while (true) {
+        codexAppId = await ask(
+          'Codex Feishu App ID',
+          existing.get('CODEX_FEISHU_APP_ID') || '',
+          { required: true },
+        );
+        if (codexAppId === agyAppId) {
+          console.log('  -> Codex App ID must be distinct from Antigravity App ID.');
+          continue;
+        }
+        break;
       }
-      break;
+      const codexAppSecret = await ask(
+        'Codex Feishu App Secret',
+        existing.get('CODEX_FEISHU_APP_SECRET') || '',
+        { required: true, maskDefault: true },
+      );
+      const codexBotName = await ask(
+        'Codex Bot Display Name',
+        existing.get('CODEX_BOT_NAME') || 'Codex',
+      );
+
+      console.log('\nOptional: fill one owner identifier if you want npm run create-group to add you:');
+      const ownerOpenId = await ask('Owner open_id (ou_xxx, optional)', existing.get('OWNER_OPEN_ID') || '');
+      const ownerMobile = ownerOpenId
+        ? existing.get('OWNER_MOBILE') || ''
+        : await ask('Owner mobile (optional)', existing.get('OWNER_MOBILE') || '');
+      const ownerEmail =
+        ownerOpenId || ownerMobile
+          ? existing.get('OWNER_EMAIL') || ''
+          : await ask('Owner email (optional)', existing.get('OWNER_EMAIL') || '');
+
+      Object.assign(updates, {
+        FEISHU_DOMAIN: selectedDomain,
+        AGY_FEISHU_APP_ID: agyAppId,
+        AGY_FEISHU_APP_SECRET: agyAppSecret,
+        AGY_BOT_NAME: agyBotName,
+        CODEX_FEISHU_APP_ID: codexAppId,
+        CODEX_FEISHU_APP_SECRET: codexAppSecret,
+        CODEX_BOT_NAME: codexBotName,
+        OWNER_OPEN_ID: ownerOpenId,
+        OWNER_MOBILE: ownerMobile,
+        OWNER_EMAIL: ownerEmail,
+      });
     }
-    const codexAppSecret = await ask(
-      'Codex Feishu App Secret',
-      existing.get('CODEX_FEISHU_APP_SECRET') || '',
-      { required: true, maskDefault: true },
-    );
-    const codexBotName = await ask(
-      'Codex Bot Display Name',
-      existing.get('CODEX_BOT_NAME') || 'Codex',
-    );
+
+    if (enableTelegram) {
+      console.log('\n--- Telegram Configuration ---');
+      const tgAgyToken = await ask(
+        'Antigravity Telegram Bot Token (from @BotFather)',
+        existing.get('TELEGRAM_AGY_BOT_TOKEN') || '',
+        { required: true, maskDefault: true },
+      );
+      const tgAgyName = await ask(
+        'Antigravity Telegram Bot Display Name',
+        existing.get('TELEGRAM_AGY_BOT_NAME') || 'Antigravity',
+      );
+
+      let tgCodexToken = '';
+      while (true) {
+        tgCodexToken = await ask(
+          'Codex Telegram Bot Token (from @BotFather)',
+          existing.get('TELEGRAM_CODEX_BOT_TOKEN') || '',
+          { required: true, maskDefault: true },
+        );
+        if (tgCodexToken === tgAgyToken) {
+          console.log('  -> Codex Bot Token must be distinct from Antigravity Bot Token.');
+          continue;
+        }
+        break;
+      }
+      const tgCodexName = await ask(
+        'Codex Telegram Bot Display Name',
+        existing.get('TELEGRAM_CODEX_BOT_NAME') || 'Codex',
+      );
+      const tgProxyUrl = await ask(
+        'Telegram HTTP/HTTPS Proxy URL (optional, e.g. http://127.0.0.1:1082)',
+        existing.get('TELEGRAM_PROXY_URL') || '',
+      );
+      const tgAllowedUsers = await ask(
+        'Allowed Telegram numeric user IDs (comma-separated, optional)',
+        existing.get('TELEGRAM_ALLOWED_USER_IDS') || '',
+      );
+
+      Object.assign(updates, {
+        TELEGRAM_AGY_BOT_TOKEN: tgAgyToken,
+        TELEGRAM_AGY_BOT_NAME: tgAgyName,
+        TELEGRAM_CODEX_BOT_TOKEN: tgCodexToken,
+        TELEGRAM_CODEX_BOT_NAME: tgCodexName,
+        TELEGRAM_PROXY_URL: tgProxyUrl,
+        TELEGRAM_ALLOWED_USER_IDS: tgAllowedUsers,
+      });
+    }
 
     const defaultCwd = await ask(
-      'Default Working Directory (DEFAULT_CWD)',
+      '\nDefault Working Directory (DEFAULT_CWD)',
       existing.get('DEFAULT_CWD') || os.homedir(),
     );
-
-    console.log('\nOptional: fill one owner identifier if you want npm run create-group to add you:');
-    const ownerOpenId = await ask('Owner open_id (ou_xxx, optional)', existing.get('OWNER_OPEN_ID') || '');
-    const ownerMobile = ownerOpenId
-      ? existing.get('OWNER_MOBILE') || ''
-      : await ask('Owner mobile (optional)', existing.get('OWNER_MOBILE') || '');
-    const ownerEmail =
-      ownerOpenId || ownerMobile
-        ? existing.get('OWNER_EMAIL') || ''
-        : await ask('Owner email (optional)', existing.get('OWNER_EMAIL') || '');
 
     let agyBin = existing.get('AGY_BIN') || '';
     if (!agyBin && !detectedAgy) {
@@ -237,67 +319,103 @@ async function runSetupWizard(): Promise<void> {
       acpxBin = await ask('Path to acpx CLI (ACPX_BIN, optional)', '');
     }
 
-    updates = {
-      FEISHU_DOMAIN: selectedDomain,
-      AGY_FEISHU_APP_ID: agyAppId,
-      AGY_FEISHU_APP_SECRET: agyAppSecret,
-      AGY_BOT_NAME: agyBotName,
-      CODEX_FEISHU_APP_ID: codexAppId,
-      CODEX_FEISHU_APP_SECRET: codexAppSecret,
-      CODEX_BOT_NAME: codexBotName,
+    Object.assign(updates, {
       DEFAULT_CWD: defaultCwd,
-      OWNER_OPEN_ID: ownerOpenId,
-      OWNER_MOBILE: ownerMobile,
-      OWNER_EMAIL: ownerEmail,
       AGY_BIN: agyBin,
       ACPX_BIN: acpxBin,
-    };
+    });
 
     const merged = mergeEnvContent(baseContent, updates);
     fs.writeFileSync(envPath, merged, { encoding: 'utf8', mode: 0o600 });
     fs.chmodSync(envPath, 0o600);
     console.log(`\nSaved ${envPath} (mode 600).`);
 
-    console.log('\nVerifying Feishu bot credentials...');
-    const agyClient = new BotClient(
-      {
-        id: 'agy',
-        name: updates.AGY_BOT_NAME,
-        appId: updates.AGY_FEISHU_APP_ID,
-        appSecret: updates.AGY_FEISHU_APP_SECRET,
-      },
-      selectedDomain,
-    );
-    const codexClient = new BotClient(
-      {
-        id: 'codex',
-        name: updates.CODEX_BOT_NAME,
-        appId: updates.CODEX_FEISHU_APP_ID,
-        appSecret: updates.CODEX_FEISHU_APP_SECRET,
-      },
-      selectedDomain,
-    );
+    if (enableFeishu) {
+      console.log('\nVerifying Feishu bot credentials...');
+      const agyClient = new BotClient(
+        {
+          id: 'agy',
+          name: updates.AGY_BOT_NAME,
+          appId: updates.AGY_FEISHU_APP_ID,
+          appSecret: updates.AGY_FEISHU_APP_SECRET,
+        },
+        selectedDomain,
+      );
+      const codexClient = new BotClient(
+        {
+          id: 'codex',
+          name: updates.CODEX_BOT_NAME,
+          appId: updates.CODEX_FEISHU_APP_ID,
+          appSecret: updates.CODEX_FEISHU_APP_SECRET,
+        },
+        selectedDomain,
+      );
 
-    try {
-      const [agyInfo, codexInfo] = await Promise.all([agyClient.init(), codexClient.init()]);
-      console.log(
-        `- ${agyInfo.appName ?? agyClient.displayName} : open_id=${agyInfo.openId ?? 'unknown'}`,
+      try {
+        const [agyInfo, codexInfo] = await Promise.all([agyClient.init(), codexClient.init()]);
+        console.log(
+          `- ${agyInfo.appName ?? agyClient.displayName} : open_id=${agyInfo.openId ?? 'unknown'}`,
+        );
+        console.log(
+          `- ${codexInfo.appName ?? codexClient.displayName} : open_id=${codexInfo.openId ?? 'unknown'}`,
+        );
+        console.log('Feishu bot credentials verified.\n');
+      } catch (err) {
+        console.error(
+          '\nWarning: Feishu bot verification failed:',
+          err instanceof Error ? err.message : String(err),
+        );
+        console.error('Check App ID / App Secret and ensure Bot capability is enabled in Feishu.\n');
+      }
+    }
+
+    if (enableTelegram) {
+      console.log('\nVerifying Telegram bot tokens...');
+      const apiBaseUrl = (existing.get('TELEGRAM_API_BASE_URL') || 'https://api.telegram.org').replace(/\/+$/, '');
+      const tgOpts = {
+        apiBaseUrl,
+        proxyUrl: updates.TELEGRAM_PROXY_URL || undefined,
+      };
+      const tgAgy = new TelegramBotClient(
+        {
+          id: 'agy',
+          name: updates.TELEGRAM_AGY_BOT_NAME,
+          token: updates.TELEGRAM_AGY_BOT_TOKEN,
+        },
+        tgOpts,
       );
-      console.log(
-        `- ${codexInfo.appName ?? codexClient.displayName} : open_id=${codexInfo.openId ?? 'unknown'}`,
+      const tgCodex = new TelegramBotClient(
+        {
+          id: 'codex',
+          name: updates.TELEGRAM_CODEX_BOT_NAME,
+          token: updates.TELEGRAM_CODEX_BOT_TOKEN,
+        },
+        tgOpts,
       );
-      console.log('Feishu bot credentials verified.\n');
-    } catch (err) {
-      console.error(
-        '\nWarning: Bot verification failed:',
-        err instanceof Error ? err.message : String(err),
-      );
-      console.error('Check App ID / App Secret and ensure Bot capability is enabled in Feishu.\n');
+
+      try {
+        const [tgAgyInfo, tgCodexInfo] = await Promise.all([tgAgy.init(), tgCodex.init()]);
+        console.log(
+          `- ${tgAgyInfo.firstName ?? tgAgy.displayName} : @${tgAgyInfo.username ?? 'unknown'} (id=${tgAgyInfo.userId ?? 'unknown'})`,
+        );
+        console.log(
+          `- ${tgCodexInfo.firstName ?? tgCodex.displayName} : @${tgCodexInfo.username ?? 'unknown'} (id=${tgCodexInfo.userId ?? 'unknown'})`,
+        );
+        console.log('Telegram bot tokens verified.\n');
+      } catch (err) {
+        console.error(
+          '\nWarning: Telegram bot verification failed:',
+          err instanceof Error ? err.message : String(err),
+        );
+        console.error('Check bot tokens and TELEGRAM_PROXY_URL if behind a firewall.\n');
+      }
     }
 
     console.log('Choose next action:');
-    console.log('  [1] Start bridge in foreground (recommended first time before saving Feishu Long Connection)');
-    console.log('  [2] Create collaboration group now (requires apps already published)');
+    console.log('  [1] Start bridge in foreground (recommended first time)');
+    if (enableFeishu) {
+      console.log('  [2] Create Feishu collaboration group now (requires Feishu apps already published)');
+    }
     if (process.platform === 'darwin') {
       console.log('  [3] Install and start macOS launchd background service');
     }
@@ -311,7 +429,7 @@ async function runSetupWizard(): Promise<void> {
         cwd: projectDir,
         stdio: 'inherit',
       });
-    } else if (choice === '2') {
+    } else if (choice === '2' && enableFeishu) {
       spawnSync(process.execPath, [path.join(projectDir, 'dist', 'scripts', 'create-group.js')], {
         cwd: projectDir,
         stdio: 'inherit',
@@ -324,8 +442,10 @@ async function runSetupWizard(): Promise<void> {
     } else {
       console.log('\nNext commands:');
       console.log(`  cd ${projectDir}`);
-      console.log('  npm start          # Start WebSocket bridge');
-      console.log('  npm run create-group');
+      console.log('  npm start          # Start bridge');
+      if (enableFeishu) {
+        console.log('  npm run create-group');
+      }
       if (process.platform === 'darwin') {
         console.log('  npm run install:launchd');
       }

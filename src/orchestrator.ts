@@ -1,12 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AppConfig, BotId } from './config.js';
 import type {
+  BotMessenger,
+  ChannelKind,
   IncomingMessage,
   MarkdownCardOptions,
   SendLocalFileResult,
   SendMarkdownCardOptions,
-} from './feishu/bot-client.js';
+} from './channels/types.js';
+import type { AppConfig, BotId } from './config.js';
 import {
   chunkMessage,
   extractFileDirectives,
@@ -21,29 +23,7 @@ import { buildCodexSessionName, CodexRunner, type CodexRunInput, type CodexRunRe
 import type { RunnerProgress } from './runners/process-utils.js';
 import { listCodexProjectRoots, StateStore } from './state.js';
 
-export interface BotMessenger {
-  readonly id: BotId;
-  readonly openId?: string;
-  readonly displayName: string;
-  sendText(chatId: string, text: string, replyToMessageId?: string): Promise<string[]>;
-  sendMarkdownCard(
-    chatId: string,
-    markdown: string,
-    opts?: SendMarkdownCardOptions,
-  ): Promise<string[]>;
-  updateMarkdownCard(
-    messageId: string,
-    markdown: string,
-    opts?: MarkdownCardOptions,
-  ): Promise<void>;
-  sendLocalFile(
-    chatId: string,
-    rawPath: string,
-    replyToMessageId?: string,
-  ): Promise<SendLocalFileResult>;
-  addReaction(messageId: string, emojiType?: string): Promise<string | undefined>;
-  removeReaction(messageId: string, reactionId: string | undefined): Promise<void>;
-}
+export type { BotMessenger, MarkdownCardOptions, SendLocalFileResult, SendMarkdownCardOptions };
 
 export interface AgyRunnerLike {
   run(input: AgyRunInput): Promise<AgyRunResult>;
@@ -72,6 +52,7 @@ const MAX_STREAM_PREVIEW_CHARS = 6000;
 
 export class Orchestrator {
   private readonly config: AppConfig;
+  private readonly channel: ChannelKind;
   private readonly stateStore: StateStore;
   private readonly bots: Record<BotId, BotMessenger>;
   private readonly agyRunner: AgyRunnerLike;
@@ -87,6 +68,7 @@ export class Orchestrator {
 
   constructor(deps: OrchestratorDeps) {
     this.config = deps.config;
+    this.channel = deps.agyBot.channel ?? deps.codexBot.channel ?? 'feishu';
     this.stateStore = deps.stateStore;
     this.bots = {
       agy: deps.agyBot,
@@ -100,14 +82,16 @@ export class Orchestrator {
       deps.progressPatchIntervalMs ?? DEFAULT_PROGRESS_PATCH_INTERVAL_MS;
   }
 
-  getSessionKey(msg: Pick<IncomingMessage, 'chatId' | 'rootId' | 'threadId'>): string {
+  getSessionKey(msg: Pick<IncomingMessage, 'channel' | 'chatId' | 'rootId' | 'threadId'>): string {
+    const channel = msg.channel ?? this.channel;
+    const base = channel === 'telegram' ? `tg:${msg.chatId}` : msg.chatId;
     if (this.config.sessionScope === 'thread') {
       const thread = msg.threadId || msg.rootId;
       if (thread) {
-        return `${msg.chatId}::${thread}`;
+        return `${base}::${thread}`;
       }
     }
-    return msg.chatId;
+    return base;
   }
 
   private markAndCheckDuplicate(key: string): boolean {
@@ -135,6 +119,21 @@ export class Orchestrator {
   }
 
   private isAllowed(msg: IncomingMessage): boolean {
+    if (this.channel === 'telegram') {
+      const tg = this.config.telegram;
+      if (!tg) return false;
+      if (tg.allowedChatIds.size > 0 && !tg.allowedChatIds.has(msg.chatId)) {
+        return false;
+      }
+      if (msg.senderType === 'user' && tg.allowedUserIds.size > 0) {
+        const uid = msg.senderUserId ?? msg.senderOpenId;
+        if (!uid || !tg.allowedUserIds.has(uid)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
     if (this.config.allowedChatIds.size > 0 && !this.config.allowedChatIds.has(msg.chatId)) {
       return false;
     }
@@ -148,26 +147,32 @@ export class Orchestrator {
 
   private getPeerNames(botId: BotId): string[] {
     const bot = this.bots[botId];
-    const configuredName = botId === 'agy' ? this.config.agyBot.name : this.config.codexBot.name;
+    const configuredName =
+      this.channel === 'telegram'
+        ? (botId === 'agy' ? this.config.telegram?.agyBot.name : this.config.telegram?.codexBot.name)
+        : (botId === 'agy' ? this.config.agyBot.name : this.config.codexBot.name);
     const aliases = botId === 'agy' ? ['Antigravity', 'agy'] : ['Codex', 'codex'];
-    return [...new Set([configuredName, bot.displayName, ...aliases].filter(Boolean))];
+    return [
+      ...new Set(
+        [configuredName, bot.displayName, bot.username, ...aliases].filter(
+          (v): v is string => Boolean(v),
+        ),
+      ),
+    ];
   }
 
   private getAtReplacements(): AtReplacement[] {
     const items: AtReplacement[] = [];
-    if (this.bots.agy.openId) {
-      items.push({
-        names: this.getPeerNames('agy'),
-        openId: this.bots.agy.openId,
-        displayName: this.bots.agy.displayName,
-      });
-    }
-    if (this.bots.codex.openId) {
-      items.push({
-        names: this.getPeerNames('codex'),
-        openId: this.bots.codex.openId,
-        displayName: this.bots.codex.displayName,
-      });
+    for (const botId of ['agy', 'codex'] as const) {
+      const bot = this.bots[botId];
+      if (bot.openId || bot.username) {
+        items.push({
+          names: this.getPeerNames(botId),
+          openId: bot.openId,
+          username: bot.username,
+          displayName: bot.displayName,
+        });
+      }
     }
     return items;
   }
@@ -208,10 +213,15 @@ export class Orchestrator {
       return;
     }
 
+    const passiveSenderName =
+      msg.senderDisplayName ||
+      (msg.senderUnionId ? `用户(${msg.senderUnionId.slice(-6)})` : '用户');
+    const activeSenderName = msg.senderDisplayName || '用户';
+
     if (msg.chatType === 'group' && !msg.mentionedSelf) {
       if (!this.markAndCheckDuplicate(`ctx:${msg.messageId}`)) {
         await this.stateStore.appendMessage(sessionKey, {
-          senderName: msg.senderUnionId ? `用户(${msg.senderUnionId.slice(-6)})` : '用户',
+          senderName: passiveSenderName,
           senderRole: 'user',
           text: msg.text,
           timestamp: new Date().toISOString(),
@@ -222,7 +232,7 @@ export class Orchestrator {
 
     if (!this.markAndCheckDuplicate(`ctx:${msg.messageId}`)) {
       await this.stateStore.appendMessage(sessionKey, {
-        senderName: '用户',
+        senderName: activeSenderName,
         senderRole: 'user',
         text: msg.text,
         timestamp: new Date().toISOString(),
@@ -235,7 +245,7 @@ export class Orchestrator {
       chatId: msg.chatId,
       chatType: msg.chatType,
       prompt: msg.text,
-      senderName: '用户',
+      senderName: activeSenderName,
       senderRole: 'user',
       replyToMessageId: msg.messageId,
       hopCount: 0,
@@ -497,6 +507,9 @@ export class Orchestrator {
     let patchPending = false;
     let inFlightPatch: Promise<void> = Promise.resolve();
 
+    const maxChunkChars = bot.maxChunkChars ?? 9000;
+    const livePreviewLimit = Math.min(MAX_STREAM_PREVIEW_CHARS, Math.max(1200, maxChunkChars - 450));
+
     const renderLiveBody = (): string => {
       const parts: string[] = [];
       if (statusLine) {
@@ -512,8 +525,8 @@ export class Orchestrator {
       if (partialText.trim()) {
         const cleanPartial = partialText.trim();
         const preview =
-          cleanPartial.length > MAX_STREAM_PREVIEW_CHARS
-            ? `...(前文已省略)...\n${cleanPartial.slice(-MAX_STREAM_PREVIEW_CHARS)}`
+          cleanPartial.length > livePreviewLimit
+            ? `...(前文已省略)...\n${cleanPartial.slice(-livePreviewLimit)}`
             : cleanPartial;
         parts.push(`${preview} ▌`);
       } else if (parts.length === 0) {
@@ -588,6 +601,7 @@ export class Orchestrator {
           prompt: params.prompt,
           senderName: params.senderName,
           senderRole: params.senderRole === 'codex' ? 'codex' : 'user',
+          channel: this.channel,
           chatType: params.chatType,
           conversationId: session.agyConversationId,
           recentMessages: session.recentMessages,
@@ -606,6 +620,7 @@ export class Orchestrator {
           prompt: params.prompt,
           senderName: params.senderName,
           senderRole: params.senderRole === 'agy' ? 'agy' : 'user',
+          channel: this.channel,
           chatType: params.chatType,
           recentMessages: session.recentMessages,
           signal: controller.signal,
@@ -629,8 +644,11 @@ export class Orchestrator {
 
       const displayMarkdown =
         textWithoutFiles || (fileDirectives.length > 0 ? '📎 已生成附件，见下方文件：' : '（已完成）');
-      const formattedMarkdown = formatFeishuCardAtMentions(displayMarkdown, this.getAtReplacements());
-      const chunks = chunkMessage(formattedMarkdown, 9000);
+      const replacements = this.getAtReplacements();
+      const formattedMarkdown = bot.formatAtMentions
+        ? bot.formatAtMentions(displayMarkdown, replacements)
+        : formatFeishuCardAtMentions(displayMarkdown, replacements);
+      const chunks = chunkMessage(formattedMarkdown, maxChunkChars);
       const footer = `✅ 完成 · 耗时 ${elapsedSec}s · cwd: \`${cwdLabel}\``;
 
       const sentIds: string[] = [];

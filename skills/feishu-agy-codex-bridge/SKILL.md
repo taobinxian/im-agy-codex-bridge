@@ -1,11 +1,11 @@
 ---
 name: feishu-agy-codex-bridge
-description: Setup, configure, verify, run as a background service, and troubleshoot the Feishu/Lark dual-bot bridge connecting local Antigravity (agy) and OpenAI Codex (acpx). Use when the user asks to connect Antigravity and Codex to Feishu/Lark, verify dual-bot credentials, create a Feishu collaboration group, install or restart the launchd/systemd bridge daemon, configure file-delivery blocklists or timeouts, or debug Feishu WebSocket, @mention relay, or permission errors.
+description: Setup, configure, verify, run as a background service, and troubleshoot the multi-channel Feishu/Lark and Telegram dual-bot bridge connecting local Antigravity (agy) and OpenAI Codex (acpx). Use when the user asks to connect Antigravity and Codex to Feishu/Lark or Telegram, verify dual-bot credentials, create a Feishu collaboration group, install or restart the launchd/systemd bridge daemon, configure TELEGRAM_PROXY_URL, file-delivery blocklists or timeouts, or debug WebSocket/polling, @mention relay, or permission errors.
 ---
 
-# Feishu Antigravity × Codex Bridge
+# Feishu & Telegram Antigravity × Codex Bridge
 
-Run a local WebSocket dual-bot service that connects **Antigravity (`agy`)** and **Codex (`acpx codex`)** into Feishu/Lark group chats and direct messages with Card 2.0 live progress streaming, `[SEND_FILE]` / `[SEND_IMAGE]` uploads, and bounded bot-to-bot `@` relay.
+Run a local dual-bot bridge service that connects **Antigravity (`agy`)** and **Codex (`acpx codex`)** into **Feishu/Lark** (WebSocket) and/or **Telegram** (long polling + optional HTTP proxy) with live progress streaming, `[SEND_FILE]` / `[SEND_IMAGE]` uploads, and bounded bot-to-bot `@` relay.
 
 ## 1. Locate or Install the Bridge
 
@@ -102,4 +102,5 @@ Adapt `scripts/feishu-agy-codex-bridge.service.example` to `~/.config/systemd/us
 - **Long tasks cut off**: Default `TASK_TIMEOUT_SEC=0` disables wall-clock limits and relies on `IDLE_TIMEOUT_SEC=900` (kills only after 15 minutes of zero stdout/stderr activity).
 - **Detailed guides**:
   - Feishu Open Platform permissions, events, and group setup: [references/feishu-setup.md](references/feishu-setup.md)
+  - Telegram `@BotFather` setup, privacy mode, and `TELEGRAM_PROXY_URL`: [references/telegram-setup.md](references/telegram-setup.md)
   - Full `.env` schema and daemon details: [references/configuration.md](references/configuration.md)
