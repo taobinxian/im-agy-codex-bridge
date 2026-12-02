@@ -90,6 +90,91 @@ function formatFeishuApiError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+const TRANSIENT_NETWORK_CODES = new Set([
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'ECONNREFUSED',
+  'EPIPE',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET',
+]);
+
+export function isTransientFeishuNetworkError(err: unknown): boolean {
+  if (Array.isArray(err)) {
+    return err.some((item) => isTransientFeishuNetworkError(item));
+  }
+
+  let cursor: unknown = err;
+  for (let depth = 0; depth < 4 && cursor && typeof cursor === 'object'; depth += 1) {
+    const obj = cursor as {
+      code?: unknown;
+      status?: unknown;
+      message?: unknown;
+      response?: { status?: unknown; data?: { code?: unknown } };
+      cause?: unknown;
+    };
+
+    const httpStatus =
+      typeof obj.response?.status === 'number'
+        ? obj.response.status
+        : typeof obj.status === 'number'
+          ? obj.status
+          : undefined;
+    if (httpStatus !== undefined) {
+      if ((httpStatus >= 500 && httpStatus < 600) || httpStatus === 429) {
+        return true;
+      }
+      if (httpStatus >= 400 && httpStatus < 500) {
+        return false;
+      }
+    }
+
+    if (typeof obj.response?.data?.code === 'number') {
+      return false;
+    }
+
+    if (typeof obj.code === 'string' && TRANSIENT_NETWORK_CODES.has(obj.code.toUpperCase())) {
+      return true;
+    }
+
+    if (
+      typeof obj.message === 'string' &&
+      /socket hang up|ECONNRESET|ETIMEDOUT|disconnected before secure TLS|network socket disconnected/i.test(
+        obj.message,
+      )
+    ) {
+      return true;
+    }
+
+    cursor = obj.cause;
+  }
+
+  return false;
+}
+
+export async function withFeishuRetry<T>(
+  fn: () => Promise<T>,
+  label: string,
+  delaysMs: number[] = [500, 1500],
+): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (attempt >= delaysMs.length || !isTransientFeishuNetworkError(err)) {
+        throw err;
+      }
+      const waitMs = delaysMs[attempt];
+      console.warn(
+        `[FeishuRetry] ${label} hit transient error (${formatFeishuApiError(err)}), retrying in ${waitMs}ms (attempt ${attempt + 1}/${delaysMs.length})`,
+      );
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+  }
+}
+
 export function buildMarkdownCard(markdown: string, opts?: MarkdownCardOptions): Record<string, unknown> {
   const elements: Array<Record<string, unknown>> = [
     {
@@ -360,13 +445,18 @@ export class BotClient implements BotMessenger {
   ): Promise<string | undefined> {
     if (replyToMessageId) {
       try {
-        const res = await this.client.im.v1.message.reply({
-          path: { message_id: replyToMessageId },
-          data: {
-            msg_type: msgType,
-            content,
-          },
-        });
+        const res = await withFeishuRetry(
+          () =>
+            this.client.im.v1.message.reply({
+              path: { message_id: replyToMessageId },
+              data: {
+                msg_type: msgType,
+                content,
+              },
+            }),
+          `${this.id}:message.reply(${msgType})`,
+          [500, 1500],
+        );
         if (res?.code && res.code !== 0) {
           throw new Error(`reply failed code=${res.code}: ${res.msg}`);
         }
@@ -378,14 +468,19 @@ export class BotClient implements BotMessenger {
       }
     }
 
-    const res = await this.client.im.v1.message.create({
-      params: { receive_id_type: 'chat_id' },
-      data: {
-        receive_id: chatId,
-        msg_type: msgType,
-        content,
-      },
-    });
+    const res = await withFeishuRetry(
+      () =>
+        this.client.im.v1.message.create({
+          params: { receive_id_type: 'chat_id' },
+          data: {
+            receive_id: chatId,
+            msg_type: msgType,
+            content,
+          },
+        }),
+      `${this.id}:message.create(${msgType})`,
+      [500, 1500],
+    );
     if (res?.code && res.code !== 0) {
       throw new Error(`Feishu message.create (${msgType}) failed code=${res.code}: ${res.msg ?? 'unknown'}`);
     }
@@ -445,10 +540,15 @@ export class BotClient implements BotMessenger {
   ): Promise<boolean> {
     try {
       const card = buildMarkdownCard(markdown, opts);
-      const res = await this.client.im.v1.message.patch({
-        path: { message_id: messageId },
-        data: { content: JSON.stringify(card) },
-      });
+      const res = await withFeishuRetry(
+        () =>
+          this.client.im.v1.message.patch({
+            path: { message_id: messageId },
+            data: { content: JSON.stringify(card) },
+          }),
+        `${this.id}:message.patch`,
+        [500],
+      );
       if (res?.code && res.code !== 0) {
         console.warn(`[BotClient:${this.id}] card patch code=${res.code}: ${res.msg ?? 'unknown'}`);
         return false;
@@ -472,12 +572,17 @@ export class BotClient implements BotMessenger {
 
     try {
       if (check.isImage && check.size <= MAX_IMAGE_UPLOAD_BYTES) {
-        const imgRes = (await this.client.im.v1.image.create({
-          data: {
-            image_type: 'message',
-            image: fs.createReadStream(check.resolvedPath),
-          },
-        })) as { image_key?: string; data?: { image_key?: string } } | null;
+        const imgRes = (await withFeishuRetry(
+          () =>
+            this.client.im.v1.image.create({
+              data: {
+                image_type: 'message',
+                image: fs.createReadStream(check.resolvedPath),
+              },
+            }),
+          `${this.id}:image.create`,
+          [500, 1500],
+        )) as { image_key?: string; data?: { image_key?: string } } | null;
 
         const imageKey = imgRes?.image_key ?? imgRes?.data?.image_key;
         if (!imageKey) {
@@ -493,13 +598,18 @@ export class BotClient implements BotMessenger {
       }
 
       const fileType = mapFeishuFileType(check.resolvedPath);
-      const fileRes = (await this.client.im.v1.file.create({
-        data: {
-          file_type: fileType,
-          file_name: path.basename(check.resolvedPath),
-          file: fs.createReadStream(check.resolvedPath),
-        },
-      })) as { file_key?: string; data?: { file_key?: string } } | null;
+      const fileRes = (await withFeishuRetry(
+        () =>
+          this.client.im.v1.file.create({
+            data: {
+              file_type: fileType,
+              file_name: path.basename(check.resolvedPath),
+              file: fs.createReadStream(check.resolvedPath),
+            },
+          }),
+        `${this.id}:file.create`,
+        [500, 1500],
+      )) as { file_key?: string; data?: { file_key?: string } } | null;
 
       const fileKey = fileRes?.file_key ?? fileRes?.data?.file_key;
       if (!fileKey) {

@@ -6,11 +6,13 @@ import test from 'node:test';
 import { loadConfig, type AppConfig, type BotId } from '../config.js';
 import type { ChannelKind } from '../channels/types.js';
 import { mergeEnvContent, parseEnvFile } from '../scripts/setup.js';
-import type {
-  IncomingMessage,
-  MarkdownCardOptions,
-  SendLocalFileResult,
-  SendMarkdownCardOptions,
+import {
+  isTransientFeishuNetworkError,
+  withFeishuRetry,
+  type IncomingMessage,
+  type MarkdownCardOptions,
+  type SendLocalFileResult,
+  type SendMarkdownCardOptions,
 } from '../feishu/bot-client.js';
 import {
   chunkMessage,
@@ -1014,4 +1016,52 @@ test('AgyStreamAccumulator separates multi-turn agent responses by step_index an
   assert.ok(updates.some((u) => u.statusLine === '正在执行工具...' && u.toolEvent === 'read_file'));
   assert.ok(updates.some((u) => u.statusLine === '工具执行完成，继续分析中...'));
   assert.ok(updates.some((u) => u.statusLine === '正在生成回复...'));
+});
+
+test('isTransientFeishuNetworkError classifies transient TLS/socket/5xx errors vs permanent 4xx errors', () => {
+  const nestedConnReset = Object.assign(new Error('fetch failed'), {
+    cause: Object.assign(new Error('disconnected before secure TLS connection was established'), {
+      code: 'ECONNRESET',
+    }),
+  });
+  assert.equal(isTransientFeishuNetworkError(nestedConnReset), true);
+  assert.equal(isTransientFeishuNetworkError(new Error('socket hang up')), true);
+  assert.equal(isTransientFeishuNetworkError({ response: { status: 503 } }), true);
+  assert.equal(
+    isTransientFeishuNetworkError({ response: { status: 400, data: { code: 99991672, msg: 'no perm' } } }),
+    false,
+  );
+  assert.equal(isTransientFeishuNetworkError(new Error('invalid argument')), false);
+});
+
+test('withFeishuRetry retries transient errors and rejects permanent errors immediately', async () => {
+  let transientCalls = 0;
+  const recovered = await withFeishuRetry(
+    async () => {
+      transientCalls += 1;
+      if (transientCalls <= 2) {
+        throw Object.assign(new Error('TLS reset'), { cause: { code: 'ECONNRESET' } });
+      }
+      return 'ok';
+    },
+    'test:transient',
+    [5, 5],
+  );
+  assert.equal(recovered, 'ok');
+  assert.equal(transientCalls, 3);
+
+  let permCalls = 0;
+  await assert.rejects(
+    () =>
+      withFeishuRetry(
+        async () => {
+          permCalls += 1;
+          throw { response: { status: 400, data: { code: 99991672 } } };
+        },
+        'test:perm',
+        [5, 5],
+      ),
+    (err: unknown) => (err as { response?: { status?: number } })?.response?.status === 400,
+  );
+  assert.equal(permCalls, 1);
 });
