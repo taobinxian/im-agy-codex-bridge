@@ -2,7 +2,7 @@
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-LABEL="${LAUNCHD_LABEL:-com.feishu-agy-codex-bridge}"
+LABEL="${LAUNCHD_LABEL:-com.im-agy-codex-bridge}"
 PLIST_PATH="$HOME/Library/LaunchAgents/${LABEL}.plist"
 LOG_DIR="${PROJECT_DIR}/data/logs"
 

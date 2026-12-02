@@ -1,10 +1,10 @@
-# Copy to ~/.config/systemd/user/feishu-agy-codex-bridge.service
+# Copy to ~/.config/systemd/user/im-agy-codex-bridge.service
 # Replace <REPO_DIR> and <NODE_BIN> with your actual paths, then run:
 #   systemctl --user daemon-reload
-#   systemctl --user enable --now feishu-agy-codex-bridge
+#   systemctl --user enable --now im-agy-codex-bridge
 
 [Unit]
-Description=Feishu Antigravity x Codex Bridge
+Description=IM Antigravity x Codex Bridge
 After=network-online.target
 Wants=network-online.target
 

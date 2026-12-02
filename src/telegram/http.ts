@@ -257,7 +257,7 @@ export async function telegramApiMultipart<T>(
   },
   options?: TelegramRequestOptions,
 ): Promise<T> {
-  const boundary = `----FeishuAgyCodexTg${Date.now().toString(16)}${Math.random().toString(16).slice(2)}`;
+  const boundary = `----ImAgyCodexTg${Date.now().toString(16)}${Math.random().toString(16).slice(2)}`;
   const chunks: Buffer[] = [];
 
   for (const [key, value] of Object.entries(fields)) {

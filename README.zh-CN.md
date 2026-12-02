@@ -1,6 +1,6 @@
-# Feishu & Telegram Antigravity × Codex Bridge
+# IM Antigravity × Codex Bridge
 
-[English](./README.md) | [飞书应用配置指南](./skills/feishu-agy-codex-bridge/references/feishu-setup.md) | [Telegram 配置指南](./skills/feishu-agy-codex-bridge/references/telegram-setup.md) | [环境变量与安全参考](./skills/feishu-agy-codex-bridge/references/configuration.md)
+[English](./README.md) | [飞书应用配置指南](./skills/im-agy-codex-bridge/references/feishu-setup.md) | [Telegram 配置指南](./skills/im-agy-codex-bridge/references/telegram-setup.md) | [环境变量与安全参考](./skills/im-agy-codex-bridge/references/configuration.md)
 
 **飞书/Lark + Telegram** 多渠道双机器人桥接服务（同时作为开箱即用的 Antigravity 插件与通用 Agent Skill 分发），将本机 **Antigravity (`agy` CLI)** 与 **OpenAI Codex (`acpx codex`)** 以两个独立机器人身份接入群聊或单聊窗口。支持仅开飞书、仅开 Telegram，或同一进程双渠道同时在线。
 
@@ -33,15 +33,15 @@
 
 ### 方式一：一行命令直接安装（推荐）
 
-自动拉取预编译插件包到 `~/.gemini/config/plugins/feishu-agy-codex-bridge`，若本机已安装 `agy` 会自动执行插件校验与启用，并引导进入交互式配置向导：
+自动拉取预编译插件包到 `~/.gemini/config/plugins/im-agy-codex-bridge`，若本机已安装 `agy` 会自动执行插件校验与启用，并引导进入交互式配置向导：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/taobinxian/feishu-agy-codex-bridge/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/taobinxian/im-agy-codex-bridge/main/install.sh | bash
 ```
 
 ### 方式二：下载 Release 预编译插件包（免 `npm install` 与编译）
 
-1. 前往 [GitHub Releases](https://github.com/taobinxian/feishu-agy-codex-bridge/releases/latest) 下载现成压缩包 `feishu-agy-codex-bridge-latest.zip`（已内置编译产物 `dist/` 与生产依赖）。
+1. 前往 [GitHub Releases](https://github.com/taobinxian/im-agy-codex-bridge/releases/latest) 下载现成压缩包 `im-agy-codex-bridge-latest.zip`（已内置编译产物 `dist/` 与生产依赖）。
 2. 解压后直接运行安装脚本或交互式配置向导：
    ```bash
    bash install.sh
@@ -54,14 +54,14 @@ curl -fsSL https://raw.githubusercontent.com/taobinxian/feishu-agy-codex-bridge/
 ### 方式三：作为通用 Agent Skill 安装
 
 ```bash
-npx skills add taobinxian/feishu-agy-codex-bridge
+npx skills add taobinxian/im-agy-codex-bridge
 ```
 
 ### 方式四：源码克隆开发
 
 ```bash
-git clone https://github.com/taobinxian/feishu-agy-codex-bridge.git
-cd feishu-agy-codex-bridge
+git clone https://github.com/taobinxian/im-agy-codex-bridge.git
+cd im-agy-codex-bridge
 npm install && npm run build
 npm run setup
 ```
@@ -69,8 +69,8 @@ npm run setup
 ## 快速上手
 
 1. 准备机器人凭证：
-   - **飞书 / Lark**：按 [飞书应用配置指南](./skills/feishu-agy-codex-bridge/references/feishu-setup.md) 创建两个企业自建应用并批量导入权限。
-   - **Telegram**：按 [Telegram 配置指南](./skills/feishu-agy-codex-bridge/references/telegram-setup.md) 通过 `@BotFather` 创建两个机器人、关闭 Privacy Mode（`/setprivacy -> Disable`），需要走代理时配置 `TELEGRAM_PROXY_URL`。
+   - **飞书 / Lark**：按 [飞书应用配置指南](./skills/im-agy-codex-bridge/references/feishu-setup.md) 创建两个企业自建应用并批量导入权限。
+   - **Telegram**：按 [Telegram 配置指南](./skills/im-agy-codex-bridge/references/telegram-setup.md) 通过 `@BotFather` 创建两个机器人、关闭 Privacy Mode（`/setprivacy -> Disable`），需要走代理时配置 `TELEGRAM_PROXY_URL`。
 2. 运行交互式配置向导（支持单选飞书、单选 Telegram 或双开，自动生成 `600` 权限 `.env` 并在线校验凭证）：
    ```bash
    npm run setup
@@ -87,7 +87,7 @@ npm run setup
   bash scripts/install-launchd.sh
   # 卸载：bash scripts/install-launchd.sh --uninstall
   ```
-- **Linux (`systemd --user`)**：参考 [scripts/feishu-agy-codex-bridge.service.example](./scripts/feishu-agy-codex-bridge.service.example)。
+- **Linux (`systemd --user`)**：参考 [scripts/im-agy-codex-bridge.service.example](./scripts/im-agy-codex-bridge.service.example)。
 
 ## 开发与打包
 

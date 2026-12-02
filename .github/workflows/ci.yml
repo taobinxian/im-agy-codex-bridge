@@ -24,11 +24,11 @@ jobs:
 
       - name: Verify release bundle contents
         run: |
-          tar -tzf release/feishu-agy-codex-bridge-v0.0.0-ci.tar.gz | grep -q "plugin.json"
-          tar -tzf release/feishu-agy-codex-bridge-v0.0.0-ci.tar.gz | grep -q "dist/index.js"
-          tar -tzf release/feishu-agy-codex-bridge-v0.0.0-ci.tar.gz | grep -q "dist/scripts/setup.js"
-          tar -tzf release/feishu-agy-codex-bridge-v0.0.0-ci.tar.gz | grep -q "node_modules/@larksuiteoapi"
-          if tar -tzf release/feishu-agy-codex-bridge-v0.0.0-ci.tar.gz | grep -qE '(\.env$|^(\./)?data/|dist/test/)'; then
+          tar -tzf release/im-agy-codex-bridge-v0.0.0-ci.tar.gz | grep -q "plugin.json"
+          tar -tzf release/im-agy-codex-bridge-v0.0.0-ci.tar.gz | grep -q "dist/index.js"
+          tar -tzf release/im-agy-codex-bridge-v0.0.0-ci.tar.gz | grep -q "dist/scripts/setup.js"
+          tar -tzf release/im-agy-codex-bridge-v0.0.0-ci.tar.gz | grep -q "node_modules/@larksuiteoapi"
+          if tar -tzf release/im-agy-codex-bridge-v0.0.0-ci.tar.gz | grep -qE '(\.env$|^(\./)?data/|dist/test/)'; then
             echo "Unexpected private or test file in release archive"
             exit 1
           fi

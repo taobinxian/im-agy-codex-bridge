@@ -51,8 +51,8 @@ for forbidden in ".env" "data" "src" "dist/test" ".git"; do
 done
 
 mkdir -p "${OUT_DIR}"
-ZIP_PATH="${OUT_DIR}/feishu-agy-codex-bridge-${VERSION}.zip"
-TAR_PATH="${OUT_DIR}/feishu-agy-codex-bridge-${VERSION}.tar.gz"
+ZIP_PATH="${OUT_DIR}/im-agy-codex-bridge-${VERSION}.zip"
+TAR_PATH="${OUT_DIR}/im-agy-codex-bridge-${VERSION}.tar.gz"
 rm -f "${ZIP_PATH}" "${TAR_PATH}"
 
 (
@@ -64,9 +64,9 @@ rm -f "${ZIP_PATH}" "${TAR_PATH}"
 (
   cd "${OUT_DIR}"
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "feishu-agy-codex-bridge-${VERSION}.zip" "feishu-agy-codex-bridge-${VERSION}.tar.gz" > SHA256SUMS.txt
+    sha256sum "im-agy-codex-bridge-${VERSION}.zip" "im-agy-codex-bridge-${VERSION}.tar.gz" > SHA256SUMS.txt
   else
-    shasum -a 256 "feishu-agy-codex-bridge-${VERSION}.zip" "feishu-agy-codex-bridge-${VERSION}.tar.gz" > SHA256SUMS.txt
+    shasum -a 256 "im-agy-codex-bridge-${VERSION}.zip" "im-agy-codex-bridge-${VERSION}.tar.gz" > SHA256SUMS.txt
   fi
 )
 

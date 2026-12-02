@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_SLUG="${FEISHU_BRIDGE_REPO:-taobinxian/feishu-agy-codex-bridge}"
-TARGET_DIR="${PLUGIN_INSTALL_DIR:-$HOME/.gemini/config/plugins/feishu-agy-codex-bridge}"
-LATEST_TAR_URL="https://github.com/${REPO_SLUG}/releases/latest/download/feishu-agy-codex-bridge-latest.tar.gz"
+REPO_SLUG="${BRIDGE_REPO:-taobinxian/im-agy-codex-bridge}"
+TARGET_DIR="${PLUGIN_INSTALL_DIR:-$HOME/.gemini/config/plugins/im-agy-codex-bridge}"
+LATEST_TAR_URL="https://github.com/${REPO_SLUG}/releases/latest/download/im-agy-codex-bridge-latest.tar.gz"
 MAIN_TAR_URL="https://github.com/${REPO_SLUG}/archive/refs/heads/main.tar.gz"
 
 if ! command -v node >/dev/null 2>&1; then
@@ -117,12 +117,12 @@ fi
 if command -v agy >/dev/null 2>&1; then
   echo "Validating Antigravity plugin..."
   agy plugin validate "${TARGET_DIR}" --strict || true
-  agy plugin enable feishu-agy-codex-bridge >/dev/null 2>&1 || true
+  agy plugin enable im-agy-codex-bridge >/dev/null 2>&1 || true
 fi
 
 echo ""
 echo "===================================================="
-echo "Installed feishu-agy-codex-bridge to:"
+echo "Installed im-agy-codex-bridge to:"
 echo "  ${TARGET_DIR}"
 echo "===================================================="
 

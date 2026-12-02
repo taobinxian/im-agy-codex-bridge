@@ -1,19 +1,19 @@
 ---
-name: feishu-agy-codex-bridge
+name: im-agy-codex-bridge
 description: Setup, configure, verify, run as a background service, and troubleshoot the multi-channel Feishu/Lark and Telegram dual-bot bridge connecting local Antigravity (agy) and OpenAI Codex (acpx). Use when the user asks to connect Antigravity and Codex to Feishu/Lark or Telegram, verify dual-bot credentials, create a Feishu collaboration group, install or restart the launchd/systemd bridge daemon, configure TELEGRAM_PROXY_URL, file-delivery blocklists or timeouts, or debug WebSocket/polling, @mention relay, or permission errors.
 ---
 
-# Feishu & Telegram Antigravity × Codex Bridge
+# IM Antigravity × Codex Bridge
 
 Run a local dual-bot bridge service that connects **Antigravity (`agy`)** and **Codex (`acpx codex`)** into **Feishu/Lark** (WebSocket) and/or **Telegram** (long polling + optional HTTP proxy) with live progress streaming, `[SEND_FILE]` / `[SEND_IMAGE]` uploads, and bounded bot-to-bot `@` relay.
 
 ## 1. Locate or Install the Bridge
 
 - **Installed as an Antigravity plugin**: the runtime root sits two levels above this skill (`../..` from `SKILL.md`).
-- **Prebuilt Release bundle** (no `npm install` or `tsc` needed): download `feishu-agy-codex-bridge-latest.zip` from GitHub Releases and run `bash install.sh` (or `npm run setup` inside the extracted folder).
+- **Prebuilt Release bundle** (no `npm install` or `tsc` needed): download `im-agy-codex-bridge-latest.zip` from GitHub Releases and run `bash install.sh` (or `npm run setup` inside the extracted folder).
 - **One-command remote install**:
   ```bash
-  curl -fsSL https://raw.githubusercontent.com/taobinxian/feishu-agy-codex-bridge/main/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/taobinxian/im-agy-codex-bridge/main/install.sh | bash
   ```
 - Run all `npm` and `scripts/*` commands from the installed plugin/repo root.
 
@@ -68,7 +68,7 @@ bash scripts/install-launchd.sh
 Check status and logs:
 
 ```bash
-launchctl list | grep feishu-agy-codex-bridge
+launchctl list | grep im-agy-codex-bridge
 tail -n 50 data/logs/bridge.out.log
 tail -n 50 data/logs/bridge.err.log
 ```
@@ -81,7 +81,7 @@ bash scripts/install-launchd.sh --uninstall
 
 ### Linux (`systemd --user`)
 
-Adapt `scripts/feishu-agy-codex-bridge.service.example` to `~/.config/systemd/user/feishu-agy-codex-bridge.service`, then run `systemctl --user daemon-reload && systemctl --user enable --now feishu-agy-codex-bridge`.
+Adapt `scripts/im-agy-codex-bridge.service.example` to `~/.config/systemd/user/im-agy-codex-bridge.service`, then run `systemctl --user daemon-reload && systemctl --user enable --now im-agy-codex-bridge`.
 
 ## 5. In-Chat Operations & Security
 

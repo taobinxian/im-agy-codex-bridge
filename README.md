@@ -1,6 +1,6 @@
-# Feishu & Telegram Antigravity × Codex Bridge
+# IM Antigravity × Codex Bridge
 
-[中文文档](./README.zh-CN.md) | [Feishu Setup Guide](./skills/feishu-agy-codex-bridge/references/feishu-setup.md) | [Telegram Setup Guide](./skills/feishu-agy-codex-bridge/references/telegram-setup.md) | [Configuration Reference](./skills/feishu-agy-codex-bridge/references/configuration.md)
+[中文文档](./README.zh-CN.md) | [Feishu Setup Guide](./skills/im-agy-codex-bridge/references/feishu-setup.md) | [Telegram Setup Guide](./skills/im-agy-codex-bridge/references/telegram-setup.md) | [Configuration Reference](./skills/im-agy-codex-bridge/references/configuration.md)
 
 A dual-bot **Feishu/Lark** and **Telegram** bridge, Antigravity plugin, and Agent Skill connecting local **Antigravity (`agy` CLI)** and **OpenAI Codex (`acpx codex`)** into group chats or direct message threads. Run Feishu alone, Telegram alone, or both simultaneously in one process.
 
@@ -33,19 +33,19 @@ Requires **Node.js >= 20**, `agy`, and `acpx`.
 
 ### Option 1: One-Command Install (Recommended)
 
-Downloads the prebuilt plugin bundle into `~/.gemini/config/plugins/feishu-agy-codex-bridge`, validates and enables it with `agy` if installed, and offers to run the interactive setup wizard:
+Downloads the prebuilt plugin bundle into `~/.gemini/config/plugins/im-agy-codex-bridge`, validates and enables it with `agy` if installed, and offers to run the interactive setup wizard:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/taobinxian/feishu-agy-codex-bridge/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/taobinxian/im-agy-codex-bridge/main/install.sh | bash
 ```
 
 ### Option 2: Download Prebuilt Plugin ZIP (No `npm install` or Build Required)
 
-1. Download `feishu-agy-codex-bridge-latest.zip` from [GitHub Releases](https://github.com/taobinxian/feishu-agy-codex-bridge/releases/latest).
+1. Download `im-agy-codex-bridge-latest.zip` from [GitHub Releases](https://github.com/taobinxian/im-agy-codex-bridge/releases/latest).
 2. Extract it (or pass it directly to `agy plugin validate <zip> --strict`).
 3. Run the bundled installer and setup wizard:
    ```bash
-   cd feishu-agy-codex-bridge-*   # or the extracted directory
+   cd im-agy-codex-bridge-*   # or the extracted directory
    bash install.sh
    ```
    Or configure directly in place without copying:
@@ -56,14 +56,14 @@ curl -fsSL https://raw.githubusercontent.com/taobinxian/feishu-agy-codex-bridge/
 ### Option 3: Agent Skill (`skills` CLI)
 
 ```bash
-npx skills add taobinxian/feishu-agy-codex-bridge
+npx skills add taobinxian/im-agy-codex-bridge
 ```
 
 ### Option 4: From Source (Development)
 
 ```bash
-git clone https://github.com/taobinxian/feishu-agy-codex-bridge.git
-cd feishu-agy-codex-bridge
+git clone https://github.com/taobinxian/im-agy-codex-bridge.git
+cd im-agy-codex-bridge
 npm install && npm run build
 npm run setup
 ```
@@ -71,8 +71,8 @@ npm run setup
 ## Quick Start
 
 1. Prepare bot credentials:
-   - **Feishu / Lark**: Follow [Feishu Setup Guide](./skills/feishu-agy-codex-bridge/references/feishu-setup.md) to create two custom apps and batch-import permissions.
-   - **Telegram**: Follow [Telegram Setup Guide](./skills/feishu-agy-codex-bridge/references/telegram-setup.md) to create two `@BotFather` bots, disable Privacy Mode (`/setprivacy -> Disable`), and optionally configure `TELEGRAM_PROXY_URL`.
+   - **Feishu / Lark**: Follow [Feishu Setup Guide](./skills/im-agy-codex-bridge/references/feishu-setup.md) to create two custom apps and batch-import permissions.
+   - **Telegram**: Follow [Telegram Setup Guide](./skills/im-agy-codex-bridge/references/telegram-setup.md) to create two `@BotFather` bots, disable Privacy Mode (`/setprivacy -> Disable`), and optionally configure `TELEGRAM_PROXY_URL`.
 2. Run the interactive setup wizard (select Feishu, Telegram, or both; writes `.env` at mode `600` and verifies bot tokens):
    ```bash
    npm run setup
@@ -89,7 +89,7 @@ npm run setup
   bash scripts/install-launchd.sh
   # Uninstall: bash scripts/install-launchd.sh --uninstall
   ```
-- **Linux (`systemd --user`)**: Use [scripts/feishu-agy-codex-bridge.service.example](./scripts/feishu-agy-codex-bridge.service.example).
+- **Linux (`systemd --user`)**: Use [scripts/im-agy-codex-bridge.service.example](./scripts/im-agy-codex-bridge.service.example).
 
 ## Development & Packaging
 

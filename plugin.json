@@ -1,15 +1,15 @@
 {
-  "name": "feishu-agy-codex-bridge",
-  "displayName": "Feishu & Telegram Antigravity × Codex Bridge",
-  "version": "1.1.0",
+  "name": "im-agy-codex-bridge",
+  "displayName": "IM Antigravity × Codex Bridge",
+  "version": "1.1.1",
   "description": "Dual-bot Feishu/Lark and Telegram bridge connecting local Antigravity (agy) and OpenAI Codex (acpx) with live progress streaming, local file delivery, and controlled bot-to-bot relay.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "taobinxian",
     "url": "https://github.com/taobinxian"
   },
-  "homepage": "https://github.com/taobinxian/feishu-agy-codex-bridge",
-  "repository": "https://github.com/taobinxian/feishu-agy-codex-bridge",
+  "homepage": "https://github.com/taobinxian/im-agy-codex-bridge",
+  "repository": "https://github.com/taobinxian/im-agy-codex-bridge",
   "suggestedPrompts": [
     "Set up and verify the Feishu or Telegram dual-bot bridge from this repository",
     "Create the Feishu collaboration group and configure launchd background service",

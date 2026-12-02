@@ -33,8 +33,8 @@ jobs:
           fi
           echo "RELEASE_TAG=${VERSION}" >> "$GITHUB_ENV"
           bash scripts/pack-release.sh "${VERSION}"
-          cp "release/feishu-agy-codex-bridge-${VERSION}.zip" "release/feishu-agy-codex-bridge-latest.zip"
-          cp "release/feishu-agy-codex-bridge-${VERSION}.tar.gz" "release/feishu-agy-codex-bridge-latest.tar.gz"
+          cp "release/im-agy-codex-bridge-${VERSION}.zip" "release/im-agy-codex-bridge-latest.zip"
+          cp "release/im-agy-codex-bridge-${VERSION}.tar.gz" "release/im-agy-codex-bridge-latest.tar.gz"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -42,6 +42,6 @@ jobs:
           tag_name: ${{ env.RELEASE_TAG }}
           generate_release_notes: true
           files: |
-            release/feishu-agy-codex-bridge-*.zip
-            release/feishu-agy-codex-bridge-*.tar.gz
+            release/im-agy-codex-bridge-*.zip
+            release/im-agy-codex-bridge-*.tar.gz
             release/SHA256SUMS.txt

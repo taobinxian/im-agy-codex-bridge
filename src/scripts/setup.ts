@@ -96,7 +96,7 @@ function detectBinary(binName: string, extraDirs: string[]): string | undefined 
 function printHelp(): void {
   console.log(
     [
-      'Feishu Antigravity x Codex Bridge - Setup Wizard',
+      'IM Antigravity x Codex Bridge - Setup Wizard',
       '',
       'Usage:',
       '  npm run setup',
@@ -138,7 +138,7 @@ async function runSetupWizard(): Promise<void> {
   ]);
 
   console.log('====================================================');
-  console.log('Feishu Antigravity x Codex Bridge - Interactive Setup');
+  console.log('IM Antigravity x Codex Bridge - Interactive Setup');
   console.log('====================================================');
   console.log(`Project dir : ${projectDir}`);
   console.log(`Node.js     : v${process.versions.node}`);
