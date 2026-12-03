@@ -1,7 +1,7 @@
 import type { BotId } from '../config.js';
 import type { AtReplacement } from '../mentions.js';
 
-export type ChannelKind = 'feishu' | 'telegram';
+export type ChannelKind = 'feishu' | 'telegram' | 'dingtalk' | 'weixin';
 
 export interface IncomingMention {
   key: string;
@@ -52,6 +52,9 @@ export interface BotMessenger {
   readonly username?: string;
   readonly displayName: string;
   readonly maxChunkChars?: number;
+  readonly supportsCardEdit?: boolean;
+  readonly suppressInitialProgressMessage?: boolean;
+  sendTyping?(chatId: string, active: boolean): Promise<void>;
   formatAtMentions?(text: string, replacements: AtReplacement[]): string;
   sendText(chatId: string, text: string, replyToMessageId?: string): Promise<string[]>;
   sendMarkdownCard(

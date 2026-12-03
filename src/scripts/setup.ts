@@ -5,9 +5,13 @@ import { spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 import { fileURLToPath } from 'node:url';
-import type { FeishuDomain } from '../config.js';
+import { loadConfig, resolveWeixinCredentialFile, type FeishuDomain } from '../config.js';
+import { DingTalkBotClient } from '../dingtalk/bot-client.js';
 import { BotClient } from '../feishu/bot-client.js';
 import { TelegramBotClient } from '../telegram/bot-client.js';
+import { DEFAULT_WEIXIN_BASE_URL } from '../weixin/api.js';
+import { WeixinBotClient } from '../weixin/bot-client.js';
+import { runWeixinLogin } from './weixin-login.js';
 
 export function parseEnvFile(content: string): Map<string, string> {
   const result = new Map<string, string>();
@@ -102,7 +106,7 @@ function printHelp(): void {
       '  npm run setup',
       '  node dist/scripts/setup.js [--help]',
       '',
-      'Walks you through configuring .env, verifying both Feishu bot credentials,',
+      'Configures and checks Feishu/Lark, Telegram, DingTalk, and personal WeChat,',
       'and optionally starting the bridge, creating a group, or installing launchd.',
     ].join('\n'),
   );
@@ -120,6 +124,7 @@ async function runSetupWizard(): Promise<void> {
   }
 
   const projectDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+  process.chdir(projectDir);
   const envPath = path.join(projectDir, '.env');
   const examplePath = path.join(projectDir, '.env.example');
 
@@ -177,16 +182,23 @@ async function runSetupWizard(): Promise<void> {
     const hasTgExisting = Boolean(
       existing.get('TELEGRAM_AGY_BOT_TOKEN') && existing.get('TELEGRAM_CODEX_BOT_TOKEN'),
     );
-    const defaultChannelChoice =
-      hasFeishuExisting && hasTgExisting ? '3' : hasTgExisting ? '2' : '1';
+    const hasDingTalkExisting = Boolean(existing.get('DINGTALK_AGY_CLIENT_ID') && existing.get('DINGTALK_CODEX_CLIENT_ID'));
+    const hasWeixinExisting = existing.get('WEIXIN_ENABLED') === 'true' || Boolean(existing.get('WEIXIN_BOT_TOKEN'));
+    const defaultChannelChoice = [
+      hasFeishuExisting && '1', hasTgExisting && '2', hasDingTalkExisting && '3', hasWeixinExisting && '4',
+    ].filter(Boolean).join(',') || '1';
 
     console.log('Select messaging channels to configure:');
-    console.log('  [1] Feishu / Lark only');
-    console.log('  [2] Telegram only');
-    console.log('  [3] Both Feishu / Lark + Telegram');
-    const channelChoice = await ask('Channel selection [1-3]', defaultChannelChoice);
-    const enableFeishu = channelChoice === '1' || channelChoice === '3';
-    const enableTelegram = channelChoice === '2' || channelChoice === '3';
+    console.log('  [1] Feishu / Lark');
+    console.log('  [2] Telegram');
+    console.log('  [3] DingTalk Stream');
+    console.log('  [4] Personal WeChat (iLink)');
+    const choices = (await ask('Channel numbers (comma-separated)', defaultChannelChoice)).split(',').map((value) => value.trim());
+    if (choices.some((choice) => !['1', '2', '3', '4'].includes(choice))) throw new Error('Select channel numbers 1 through 4.');
+    const enableFeishu = choices.includes('1');
+    const enableTelegram = choices.includes('2');
+    const enableDingTalk = choices.includes('3');
+    const enableWeixin = choices.includes('4');
 
     if (enableFeishu) {
       console.log('\n--- Feishu / Lark Configuration ---');
@@ -305,6 +317,58 @@ async function runSetupWizard(): Promise<void> {
       });
     }
 
+    if (enableDingTalk) {
+      console.log('\n--- DingTalk Stream Configuration ---');
+      for (const [id, name] of [['AGY', 'Antigravity'], ['CODEX', 'Codex']]) {
+        const prefix = `DINGTALK_${id}`;
+        const clientId = await ask(`${name} DingTalk Client ID`, existing.get(`${prefix}_CLIENT_ID`) || '', { required: true });
+        if (id === 'CODEX' && clientId === updates.DINGTALK_AGY_CLIENT_ID) {
+          throw new Error('DingTalk requires two distinct Client IDs.');
+        }
+        updates[`${prefix}_CLIENT_ID`] = clientId;
+        updates[`${prefix}_CLIENT_SECRET`] = await ask(
+          `${name} DingTalk Client Secret`, existing.get(`${prefix}_CLIENT_SECRET`) || '',
+          { required: true, maskDefault: true },
+        );
+        updates[`${prefix}_CARD_TEMPLATE_ID`] = await ask(
+          `${name} AI Card template ID (optional)`, existing.get(`${prefix}_CARD_TEMPLATE_ID`) || '',
+        );
+      }
+      updates.DINGTALK_ALLOWED_USER_IDS = await ask(
+        'Allowed DingTalk user IDs (comma-separated, optional)', existing.get('DINGTALK_ALLOWED_USER_IDS') || '',
+      );
+      updates.DINGTALK_ALLOWED_CHAT_IDS = await ask(
+        'Allowed DingTalk conversation IDs (comma-separated, optional)', existing.get('DINGTALK_ALLOWED_CHAT_IDS') || '',
+      );
+    }
+
+    if (enableWeixin) {
+      console.log('\n--- Personal WeChat (iLink) Configuration ---');
+      const credentialPath = await ask(
+        'WeChat credential file', existing.get('WEIXIN_CREDENTIAL_FILE') || './data/weixin-bot.json',
+      );
+      const credentialFile = resolveWeixinCredentialFile('agy', credentialPath);
+      const paired = fs.existsSync(credentialFile) || Boolean(existing.get('WEIXIN_BOT_TOKEN'));
+      const pairNow = (await ask('Run weixin-login now to pair via QR code? (y/n)', paired ? 'n' : 'y')).toLowerCase();
+      let pairedUserId: string | undefined;
+      if (pairNow === 'y' || pairNow === 'yes') {
+        const credentials = await runWeixinLogin({
+          id: 'agy',
+          baseUrl: process.env.WEIXIN_BASE_URL?.trim() || existing.get('WEIXIN_BASE_URL') || DEFAULT_WEIXIN_BASE_URL,
+          credentialFile,
+          askVerifyCode: () => ask('Enter the verification code shown on your phone', '', { required: true }),
+        });
+        pairedUserId = credentials.userId;
+        updates.WEIXIN_BOT_TOKEN = '';
+      }
+      updates.WEIXIN_ENABLED = 'true';
+      updates.WEIXIN_CREDENTIAL_FILE = credentialPath;
+      updates.WEIXIN_ALLOWED_USER_IDS = await ask(
+        'Allowed WeChat iLink user IDs (comma-separated, optional)',
+        existing.get('WEIXIN_ALLOWED_USER_IDS') || pairedUserId || '',
+      );
+    }
+
     const defaultCwd = await ask(
       '\nDefault Working Directory (DEFAULT_CWD)',
       existing.get('DEFAULT_CWD') || os.homedir(),
@@ -408,6 +472,21 @@ async function runSetupWizard(): Promise<void> {
           err instanceof Error ? err.message : String(err),
         );
         console.error('Check bot tokens and TELEGRAM_PROXY_URL if behind a firewall.\n');
+      }
+    }
+
+    if (enableDingTalk || enableWeixin) {
+      const config = loadConfig({ envFile: envPath });
+      if (enableDingTalk && config.dingtalk) {
+        console.log('\nVerifying DingTalk bot credentials...');
+        await Promise.all([config.dingtalk.agyBot, config.dingtalk.codexBot].map((bot) => new DingTalkBotClient(bot).init()));
+        console.log('DingTalk bot credentials verified.');
+      }
+      if (enableWeixin) {
+        if (!config.weixin) throw new Error('WeChat is disabled by the current environment. Check WEIXIN_ENABLED.');
+        console.log(`\nChecking WeChat configuration (${config.weixin.singleBotMode ? 'single-bot' : 'dual-bot'})...`);
+        await new WeixinBotClient(config.weixin.agyBot).init();
+        if (config.weixin.codexBot) await new WeixinBotClient(config.weixin.codexBot).init();
       }
     }
 

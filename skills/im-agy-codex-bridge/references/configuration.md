@@ -4,9 +4,9 @@
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `AGY_FEISHU_APP_ID` / `AGY_FEISHU_APP_SECRET` | Optional (if Telegram set) | Credentials for the Antigravity Feishu app |
+| `AGY_FEISHU_APP_ID` / `AGY_FEISHU_APP_SECRET` | Optional if another channel is configured | Credentials for the Antigravity Feishu app |
 | `AGY_BOT_NAME` / `AGY_BOT_OPEN_ID` | `Antigravity` / auto | Display name & optional `open_id` override |
-| `CODEX_FEISHU_APP_ID` / `CODEX_FEISHU_APP_SECRET` | Optional (if Telegram set) | Credentials for the Codex Feishu app |
+| `CODEX_FEISHU_APP_ID` / `CODEX_FEISHU_APP_SECRET` | Optional if another channel is configured | Credentials for the Codex Feishu app |
 | `CODEX_BOT_NAME` / `CODEX_BOT_OPEN_ID` | `Codex` / auto | Display name & optional `open_id` override |
 | `FEISHU_DOMAIN` | `feishu` | `feishu` (China) or `lark` (International) |
 | `TELEGRAM_AGY_BOT_TOKEN` / `TELEGRAM_AGY_BOT_NAME` | Optional / `Antigravity` | `@BotFather` token & display name for Telegram Antigravity bot |
@@ -15,6 +15,21 @@
 | `TELEGRAM_ALLOWED_USER_IDS` | Empty (all humans) | Comma-separated Telegram numeric `user_id`s |
 | `TELEGRAM_PROXY_URL` | `HTTPS_PROXY` / empty | HTTP/HTTPS proxy URL for `api.telegram.org` (e.g. `http://127.0.0.1:1082`) |
 | `TELEGRAM_API_BASE_URL` | `https://api.telegram.org` | Optional Telegram Bot API base URL override |
+| `DINGTALK_AGY_CLIENT_ID` / `DINGTALK_AGY_CLIENT_SECRET` | Empty | Antigravity DingTalk Stream app credentials. Both apps must be fully configured to enable DingTalk. |
+| `DINGTALK_CODEX_CLIENT_ID` / `DINGTALK_CODEX_CLIENT_SECRET` | Empty | Credentials for a distinct Codex DingTalk Stream app |
+| `DINGTALK_AGY_BOT_NAME` / `DINGTALK_CODEX_BOT_NAME` | `Antigravity` / `Codex` | Names used in messages and relay |
+| `DINGTALK_AGY_ROBOT_CODE` / `DINGTALK_CODEX_ROBOT_CODE` | Client IDs | Robot codes used for OpenAPI sending |
+| `DINGTALK_AGY_CARD_TEMPLATE_ID` / `DINGTALK_CODEX_CARD_TEMPLATE_ID` | Empty | Optional streaming AI Card template IDs |
+| `DINGTALK_CARD_CONTENT_KEY` | `content` | Card template Markdown variable |
+| `DINGTALK_ALLOWED_CHAT_IDS` / `DINGTALK_ALLOWED_USER_IDS` | Empty | Comma-separated conversation and user ID allowlists |
+| `WEIXIN_ENABLED` | Auto when a primary token is available | `false` disables the channel and `true` requires credentials |
+| `WEIXIN_CREDENTIAL_FILE` / `WEIXIN_CODEX_CREDENTIAL_FILE` | `./data/weixin-bot.json` / `./data/weixin-codex-bot.json` | Credential files created by `npm run weixin-login` |
+| `WEIXIN_BOT_TOKEN` / `WEIXIN_CODEX_BOT_TOKEN` | Credential file `botToken` | Optional token overrides. A distinct Codex token enables dual-bot mode. |
+| `WEIXIN_BASE_URL` | Credential file `baseUrl` or `https://ilinkai.weixin.qq.com` | Override for both bots' iLink API URLs |
+| `WEIXIN_CDN_BASE_URL` | `https://novac2c.cdn.weixin.qq.com/c2c` | CDN fallback for media uploads |
+| `WEIXIN_AGY_BOT_NAME` / `WEIXIN_CODEX_BOT_NAME` | `Antigravity` / `Codex` | Agent display names |
+| `WEIXIN_ALLOWED_USER_IDS` | Empty | Comma-separated iLink user IDs printed by login |
+| `WEIXIN_SYNC_BUF_FILE` / `WEIXIN_CODEX_SYNC_BUF_FILE` | `./data/weixin-sync-buf.json` / `./data/weixin-codex-sync-buf.json` | Separate polling cursors saved with mode `0600` |
 | `DEFAULT_CWD` | `$HOME` | Initial working directory for new chats (supports `~/`) |
 | `ALLOWED_CHAT_IDS` | Empty (all joined) | Comma-separated `oc_xxx` chat allowlist |
 | `ALLOWED_USER_UNION_IDS` | Empty (all humans) | Comma-separated `on_xxx` user allowlist |
@@ -38,7 +53,8 @@
 ## File Delivery Guardrails
 
 When a runner emits `[SEND_FILE:/abs/path]` or `[SEND_IMAGE:/abs/path]` outside Markdown code spans:
-- Files larger than 30 MB or empty (`0` bytes) are rejected.
+- The per-file limit is 20 MB for DingTalk and 30 MB for other channels. Empty files are rejected.
 - Images (`<= 10 MB`, `.png`/`.jpg`/`.jpeg`/`.webp`/`.gif`/`.bmp`/`.ico`/`.tiff`/`.heic`) upload via Feishu `im.v1.image.create` or Telegram `sendPhoto`; other files upload via Feishu `im.v1.file.create` or Telegram `sendDocument`.
-- Built-in secret blocks always reject: `.env`, `.env.*`, `*clientsecret*`, `.ssh/`, `.gnupg/`, `.aws/`, `.npmrc`, `.pypirc`, `id_rsa`/`id_ed25519`/`id_ecdsa`, `.openclaw/openclaw.json`, `.hermes/.env`.
+- DingTalk uploads with the media API. WeChat sends images, videos, and files through the encrypted iLink CDN.
+- Built-in path blocks cover `.env`, `.env.*`, `*clientsecret*`, `.ssh/`, `.gnupg/`, `.aws/`, `.npmrc`, `.pypirc`, SSH key names, `.hermes/.env`, `.openclaw/openclaw.json`, and `.openclaw/openclaw-weixin/`. WeChat credential files and polling cursors are blocked from upload.
 - Add organization-specific vault folders to `BLOCKED_PATH_PATTERNS` (e.g., `BLOCKED_PATH_PATTERNS=vault/secrets,/private-keys\/.*\.pem$/i`).

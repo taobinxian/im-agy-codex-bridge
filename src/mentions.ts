@@ -55,7 +55,6 @@ interface TextSegment {
   text: string;
 }
 
-const MAX_FEISHU_FILE_BYTES = 30 * 1024 * 1024;
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.ico', '.tiff', '.heic']);
 
 function escapeRegExp(value: string): string {
@@ -66,7 +65,7 @@ function escapeRegExp(value: string): string {
  * Splits markdown-ish text into code spans (fenced ``` blocks or inline `...`)
  * and plain prose segments so @Bot detection and <at> formatting never touch code.
  */
-function splitCodeSpans(text: string): TextSegment[] {
+export function splitCodeSpans(text: string): TextSegment[] {
   const segments: TextSegment[] = [];
   const codePattern = /```[\s\S]*?```|`[^`\n]+`/g;
   let lastIndex = 0;
@@ -182,17 +181,24 @@ export function formatFeishuCardAtMentions(text: string, replacements: AtReplace
  * Converts @BotName mentions outside code spans into Telegram @username (or @DisplayName) mentions.
  */
 export function formatTelegramAtMentions(text: string, replacements: AtReplacement[]): string {
+  return formatPlainAtMentions(text, replacements.map((item) => ({
+    ...item,
+    displayName: item.username?.replace(/^@+/, '') || item.displayName,
+  })));
+}
+
+export function formatPlainAtMentions(text: string, replacements: AtReplacement[]): string {
   const segments = splitCodeSpans(text);
   return segments
     .map((seg) => {
       if (seg.isCode) return seg.text;
       let out = seg.text;
       for (const item of replacements) {
-        const handle = item.username?.replace(/^@+/, '') || item.displayName;
+        const handle = item.displayName;
         if (!handle) continue;
         const regex = buildMentionRegex(item.names);
         if (!regex) continue;
-        out = out.replace(regex, `$1@${handle}`);
+        out = out.replace(regex, (_match: string, boundary: string) => `${boundary}@${handle}`);
       }
       return out;
     })
@@ -232,11 +238,12 @@ export function extractFileDirectives(text: string): ExtractedFilesResult {
 }
 
 /**
- * Validates that a local path is safe and eligible to upload to Feishu (<= 30 MB, non-sensitive).
+ * Validates the upload size and blocks sensitive paths, including symlink targets.
  */
 export function validateSendableFilePath(
   rawPath: string,
   extraBlockedPatterns: string[] = [],
+  maxBytes = 30 * 1024 * 1024,
 ): FileValidationResult {
   let candidate = rawPath.trim().replace(/^["']|["']$/g, '').trim();
   if (!candidate) {
@@ -246,9 +253,6 @@ export function validateSendableFilePath(
     candidate = path.join(os.homedir(), candidate.slice(2));
   }
   const resolvedPath = path.resolve(candidate);
-  const normalizedSlash = resolvedPath.replace(/\\/g, '/');
-  const normalizedLower = normalizedSlash.toLowerCase();
-  const baseName = path.basename(resolvedPath).toLowerCase();
 
   const blockedPatterns = [
     /(^|\/)\.env($|\.)/i,
@@ -260,32 +264,31 @@ export function validateSendableFilePath(
     /(^|\/)\.pypirc$/i,
     /(^|\/)id_(rsa|ed25519|ecdsa)(\.pub)?$/i,
     /\.openclaw\/openclaw\.json$/i,
+    /weixin-(codex-)?bot\.json$/i,
+    /weixin-(codex-)?sync-buf\.json$/i,
+    /\.openclaw\/openclaw-weixin(\/|$)/i,
     /\.hermes\/\.env$/i,
   ];
-  const matchesExtra = extraBlockedPatterns.some((rawPattern) => {
-    const pattern = rawPattern.trim();
-    if (!pattern) return false;
-    if (pattern.startsWith('/') && pattern.lastIndexOf('/') > 0) {
-      const lastSlash = pattern.lastIndexOf('/');
-      const body = pattern.slice(1, lastSlash);
-      const flags = pattern.slice(lastSlash + 1) || 'i';
-      try {
-        return new RegExp(body, flags).test(normalizedSlash);
-      } catch {
-        // Fall through to substring check on invalid regex syntax.
+  const isBlocked = (filePath: string) => {
+    const normalized = filePath.replace(/\\/g, '/');
+    return blockedPatterns.some((re) => re.test(normalized)) || extraBlockedPatterns.some((rawPattern) => {
+      const pattern = rawPattern.trim();
+      if (!pattern) return false;
+      if (pattern.startsWith('/') && pattern.lastIndexOf('/') > 0) {
+        const lastSlash = pattern.lastIndexOf('/');
+        const body = pattern.slice(1, lastSlash);
+        const flags = pattern.slice(lastSlash + 1) || 'i';
+        try {
+          return new RegExp(body, flags).test(normalized);
+        } catch {
+          // Fall through to substring check on invalid regex syntax.
+        }
       }
-    }
-    return normalizedLower.includes(pattern.replace(/\\/g, '/').toLowerCase());
-  });
-
-  if (
-    blockedPatterns.some((re) => re.test(normalizedSlash)) ||
-    matchesExtra ||
-    baseName === '.env' ||
-    baseName.startsWith('.env.')
-  ) {
-    return { ok: false, reason: `安全策略拦截：禁止外发敏感文件 (${path.basename(resolvedPath)})` };
-  }
+      return normalized.toLowerCase().includes(pattern.replace(/\\/g, '/').toLowerCase());
+    });
+  };
+  const blocked = { ok: false as const, reason: `安全策略拦截：禁止外发敏感文件 (${path.basename(resolvedPath)})` };
+  if (isBlocked(resolvedPath)) return blocked;
 
   if (!fs.existsSync(resolvedPath)) {
     return { ok: false, reason: `文件不存在：${resolvedPath}` };
@@ -293,6 +296,8 @@ export function validateSendableFilePath(
 
   let stat: fs.Stats;
   try {
+    const realPath = fs.realpathSync(resolvedPath);
+    if (realPath !== resolvedPath && isBlocked(realPath)) return blocked;
     stat = fs.statSync(resolvedPath);
   } catch (err) {
     return { ok: false, reason: `无法读取文件信息：${err instanceof Error ? err.message : String(err)}` };
@@ -302,11 +307,12 @@ export function validateSendableFilePath(
     return { ok: false, reason: `路径不是普通文件：${resolvedPath}` };
   }
   if (stat.size <= 0) {
-    return { ok: false, reason: `空文件无法上传到飞书：${path.basename(resolvedPath)}` };
+    return { ok: false, reason: `空文件无法上传：${path.basename(resolvedPath)}` };
   }
-  if (stat.size > MAX_FEISHU_FILE_BYTES) {
+  if (stat.size > maxBytes) {
+    const limitMb = maxBytes / (1024 * 1024);
     const mb = (stat.size / (1024 * 1024)).toFixed(1);
-    return { ok: false, reason: `文件超过飞书 30MB 上限（当前 ${mb}MB）：${path.basename(resolvedPath)}` };
+    return { ok: false, reason: `文件超过 ${limitMb}MB 上限（当前 ${mb}MB）：${path.basename(resolvedPath)}` };
   }
 
   const ext = path.extname(resolvedPath).toLowerCase();

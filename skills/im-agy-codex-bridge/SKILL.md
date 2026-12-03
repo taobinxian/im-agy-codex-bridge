@@ -1,11 +1,11 @@
 ---
 name: im-agy-codex-bridge
-description: Setup, configure, verify, run as a background service, and troubleshoot the multi-channel Feishu/Lark and Telegram dual-bot bridge connecting local Antigravity (agy) and OpenAI Codex (acpx). Use when the user asks to connect Antigravity and Codex to Feishu/Lark or Telegram, verify dual-bot credentials, create a Feishu collaboration group, install or restart the launchd/systemd bridge daemon, configure TELEGRAM_PROXY_URL, file-delivery blocklists or timeouts, or debug WebSocket/polling, @mention relay, or permission errors.
+description: Setup, configure, verify, run as a background service, and troubleshoot the Feishu/Lark, Telegram, DingTalk Stream, and personal WeChat bridge connecting local Antigravity (agy) and OpenAI Codex (acpx). Use when the user asks to connect Antigravity and Codex to Feishu/Lark, Telegram, DingTalk, or WeChat, pair a WeChat bot by QR code, verify bot credentials, create a Feishu collaboration group, install or restart the launchd/systemd bridge daemon, configure TELEGRAM_PROXY_URL, file-delivery blocklists or timeouts, or debug WebSocket/polling, @mention relay, or permission errors.
 ---
 
 # IM Antigravity × Codex Bridge
 
-Run a local dual-bot bridge service that connects **Antigravity (`agy`)** and **Codex (`acpx codex`)** into **Feishu/Lark** (WebSocket) and/or **Telegram** (long polling + optional HTTP proxy) with live progress streaming, `[SEND_FILE]` / `[SEND_IMAGE]` uploads, and bounded bot-to-bot `@` relay.
+Run a local dual-bot bridge service that connects **Antigravity (`agy`)** and **Codex (`acpx codex`)** into **Feishu/Lark** (WebSocket), **Telegram** (long polling), **DingTalk** (Stream), and **personal WeChat** (iLink) with live progress streaming, `[SEND_FILE]` / `[SEND_IMAGE]` uploads, and bounded bot-to-bot `@` relay.
 
 ## 1. Locate or Install the Bridge
 
@@ -31,7 +31,7 @@ If `agy` or `acpx` is outside default `PATH`, set `AGY_BIN` / `ACPX_BIN` in `.en
 
 ## 3. First-Time Setup & Verification
 
-Follow this order strictly because Feishu rejects saving Long Connection mode unless an active WebSocket client is already connected:
+Choose any combination of channels in the setup wizard. For Feishu, start the WebSocket bridge before saving Long Connection mode.
 
 1. **If cloned from source without prebuilt `dist/`**, build once:
    ```bash
@@ -39,7 +39,7 @@ Follow this order strictly because Feishu rejects saving Long Connection mode un
    ```
    *(Skip this step if installed from a Release zip/tarball or `install.sh`.)*
 2. **Configure `.env` and verify bot tokens**:
-   Run the interactive wizard (writes `.env` at mode `600`, preserves existing keys, and checks both bots via Feishu API):
+   Run the interactive wizard (writes `.env` at mode `600`, preserves existing keys, and checks configured bots):
    ```bash
    npm run setup
    ```
@@ -49,11 +49,13 @@ Follow this order strictly because Feishu rejects saving Long Connection mode un
    npm start
    ```
    Keep it running while enabling **Long Connection** + `im.message.receive_v1` in both Feishu apps, then publish versions for both apps.
-4. **Create the collaboration group**:
+4. **Create a Feishu collaboration group**:
    ```bash
    npm run create-group
    ```
    Copy the printed `chat_id` into `ALLOWED_CHAT_IDS` in `.env`, and lock `ALLOWED_USER_UNION_IDS` to authorized `on_xxx` union IDs (inspect inbound logs after sending a test message if unknown).
+
+Enable DingTalk by configuring two distinct Stream robots. Pair personal WeChat with `npm run weixin-login`. In a single-bot WeChat DM, send a regular message to Antigravity or use `/codex <task>` or `@Codex <task>` to reach Codex. Use `npm run weixin-login -- --bot codex` to pair a second account.
 
 ## 4. Background Daemon Management
 
@@ -100,7 +102,10 @@ Adapt `scripts/im-agy-codex-bridge.service.example` to `~/.config/systemd/user/i
 - **`code=99991672` on file upload**: Missing `im:resource` scope or app version was not republished after adding permissions.
 - **Error `230002` in DM (`p2p`)**: Only group chats support cross-bot `@` relay; `p2p` disables relay automatically because the other bot is not a member of the DM.
 - **Long tasks cut off**: Default `TASK_TIMEOUT_SEC=0` disables wall-clock limits and relies on `IDLE_TIMEOUT_SEC=900` (kills only after 15 minutes of zero stdout/stderr activity).
+- **WeChat session expired (-14)**: Run `npm run weixin-login` for the affected bot and restart the bridge to load the new credential.
 - **Detailed guides**:
   - Feishu Open Platform permissions, events, and group setup: [references/feishu-setup.md](references/feishu-setup.md)
   - Telegram `@BotFather` setup, privacy mode, and `TELEGRAM_PROXY_URL`: [references/telegram-setup.md](references/telegram-setup.md)
+  - DingTalk Stream robots, permissions, and AI Cards: [references/dingtalk-setup.md](references/dingtalk-setup.md)
+  - Personal WeChat QR login and single- or dual-bot routing: [references/weixin-setup.md](references/weixin-setup.md)
   - Full `.env` schema and daemon details: [references/configuration.md](references/configuration.md)

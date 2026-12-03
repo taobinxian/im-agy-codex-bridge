@@ -169,10 +169,12 @@ function summarizeToolCall(toolName: string, params?: Record<string, unknown>): 
 }
 
 export function buildAgyPrompt(input: AgyRunInput, config: AppConfig): string {
-  const isTelegram = input.channel === 'telegram';
-  const agyName = isTelegram ? (config.telegram?.agyBot.name ?? config.agyBot.name) : config.agyBot.name;
-  const codexName = isTelegram ? (config.telegram?.codexBot.name ?? config.codexBot.name) : config.codexBot.name;
-  const channelLabel = isTelegram ? 'Telegram' : '飞书';
+  const channel = input.channel ?? 'feishu';
+  const channelLabel = { telegram: 'Telegram', feishu: '飞书', dingtalk: '钉钉', weixin: '微信' }[channel];
+  const agentNames = channel === 'weixin' ? [config.weixin?.agyBotName, config.weixin?.codexBotName]
+    : channel === 'feishu' ? [config.agyBot.name, config.codexBot.name]
+    : [config[channel]?.agyBot.name, config[channel]?.codexBot.name];
+  const [agyName = config.agyBot.name, codexName = config.codexBot.name] = agentNames;
   const isDm = input.chatType === 'p2p';
   const recentBlock =
     input.recentMessages.length > 0
@@ -194,13 +196,19 @@ export function buildAgyPrompt(input: AgyRunInput, config: AppConfig): string {
         `3. 当在群里与用户协作时，优先通过 @${codexName} 在${channelLabel}群中公开派发任务，让用户能实时看到协同过程，而不是私下静默调用 acpx。`,
       ];
 
-  const displayRules = isTelegram
+  const displayRules = channel === 'telegram'
     ? [
         `[${channelLabel}消息展示与发文件能力]`,
         `1. 你的回复会自动转为 Telegram HTML 渲染，支持标题、加粗、列表、行内代码、代码块和链接，请直接使用标准 Markdown。`,
         `2. 如果用户要查看本地文件或图片（例如 .html、.md、.pdf、.png 等），请在回复中单独一行输出指令 \`[SEND_FILE:/绝对路径/文件名]\`（或 \`[SEND_IMAGE:/绝对路径/图片]\`），桥接器会自动上传并直接发到 Telegram 聊天中。`,
       ]
-    : [
+    : channel === 'weixin' || channel === 'dingtalk' ? [
+        `[${channelLabel}消息展示与发文件能力]`,
+        channel === 'weixin'
+          ? '回复会以微信纯文本显示，请使用简洁段落和列表，避免 HTML 和复杂 Markdown 表格。'
+          : '回复以钉钉 Markdown 展示，请使用标准 Markdown（标题、列表、代码块、链接）。',
+        `每个本地附件指令单独占一行：\`[SEND_FILE:/绝对路径/文件名]\` 或 \`[SEND_IMAGE:/绝对路径/图片]\`。`,
+      ] : [
         `[飞书消息展示与发文件能力]`,
         `1. 你的回复会以飞书卡片 Markdown (Card 2.0) 渲染，支持标题、加粗、列表、表格、代码块和链接，请直接使用标准 Markdown。`,
         `2. 如果用户要查看本地文件或图片（例如 .html、.md、.pdf、.png 等），请在回复中单独一行输出指令 \`[SEND_FILE:/绝对路径/文件名]\`（或 \`[SEND_IMAGE:/绝对路径/图片]\`），桥接器会自动上传并直接发到飞书群里作为附件。`,

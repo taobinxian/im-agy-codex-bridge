@@ -54,10 +54,12 @@ export function buildCodexSessionName(sessionKey: string, cwd: string, epoch: nu
 }
 
 export function buildCodexPrompt(input: CodexRunInput, config: AppConfig): string {
-  const isTelegram = input.channel === 'telegram';
-  const agyName = isTelegram ? (config.telegram?.agyBot.name ?? config.agyBot.name) : config.agyBot.name;
-  const codexName = isTelegram ? (config.telegram?.codexBot.name ?? config.codexBot.name) : config.codexBot.name;
-  const channelLabel = isTelegram ? 'Telegram' : '飞书';
+  const channel = input.channel ?? 'feishu';
+  const channelLabel = { telegram: 'Telegram', feishu: '飞书', dingtalk: '钉钉', weixin: '微信' }[channel];
+  const agentNames = channel === 'weixin' ? [config.weixin?.agyBotName, config.weixin?.codexBotName]
+    : channel === 'feishu' ? [config.agyBot.name, config.codexBot.name]
+    : [config[channel]?.agyBot.name, config[channel]?.codexBot.name];
+  const [agyName = config.agyBot.name, codexName = config.codexBot.name] = agentNames;
   const isDm = input.chatType === 'p2p';
   const recentBlock =
     input.recentMessages.length > 0
@@ -73,13 +75,19 @@ export function buildCodexPrompt(input: CodexRunInput, config: AppConfig): strin
       ? `本次任务由 @${agyName} 派发：任务完成后请在最终回复末尾加上 "@${agyName}"，并附带清晰的结果摘要、改动文件与验证输出，以便 ${agyName} 在群内验收并向用户汇报。`
       : `本次任务由群内用户直接派发：完成后直接向用户汇报结果即可，不需要在回复中添加 "@${agyName}"（除非你明确需要把结果交由 ${agyName} 接力处理）。`;
 
-  const displayRules = isTelegram
+  const displayRules = channel === 'telegram'
     ? [
         `[${channelLabel}展示与发文件规则]`,
         `1. 你的回复会自动转为 Telegram HTML 渲染，请直接使用标准 Markdown（标题、代码块、列表、链接）。`,
         `2. 若需向 Telegram 发送本地文件或图片，可在回复中单独一行输出 \`[SEND_FILE:/绝对路径/文件名]\` 或 \`[SEND_IMAGE:/绝对路径/图片]\`。`,
       ]
-    : [
+    : channel === 'weixin' || channel === 'dingtalk' ? [
+        `[${channelLabel}展示与发文件规则]`,
+        channel === 'weixin'
+          ? '回复会以微信纯文本显示，请使用简洁段落和列表，避免 HTML 和复杂 Markdown 表格。'
+          : '回复以钉钉 Markdown 展示，请使用标准 Markdown（标题、列表、代码块、链接）。',
+        `每个本地附件指令单独占一行：\`[SEND_FILE:/绝对路径/文件名]\` 或 \`[SEND_IMAGE:/绝对路径/图片]\`。`,
+      ] : [
         `[飞书展示与发文件规则]`,
         `1. 你的回复会以飞书卡片 Markdown (Card 2.0) 渲染，请直接使用标准 Markdown（标题、表格、代码块、列表）。`,
         `2. 若需向飞书群发送本地文件或图片，可在回复中单独一行输出 \`[SEND_FILE:/绝对路径/文件名]\` 或 \`[SEND_IMAGE:/绝对路径/图片]\`。`,

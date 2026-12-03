@@ -1,0 +1,777 @@
+import assert from 'node:assert/strict';
+import { createDecipheriv, createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { DWClient, TOPIC_ROBOT } from 'dingtalk-stream';
+import type { BotMessenger, ChannelKind, IncomingMessage } from '../channels/types.js';
+import { loadConfig, type BotId, type WeixinBotConfig } from '../config.js';
+import { DingTalkTokenCache, sendSessionWebhookMarkdown } from '../dingtalk/api.js';
+import { DingTalkBotClient, normalizeDingTalkRobotMessage, type DingTalkRobotPayload } from '../dingtalk/bot-client.js';
+import { formatPlainAtMentions, validateSendableFilePath } from '../mentions.js';
+import { Orchestrator } from '../orchestrator.js';
+import { buildAgyPrompt } from '../runners/agy-runner.js';
+import { buildCodexPrompt } from '../runners/codex-runner.js';
+import { runWeixinLogin } from '../scripts/weixin-login.js';
+import { StateStore } from '../state.js';
+import { getWeixinUpdates, parseWeixinApiJson, type WeixinMessage } from '../weixin/api.js';
+import { createWeixinAgentMessenger, normalizeWeixinMessage, WeixinBotClient } from '../weixin/bot-client.js';
+import { aesEcbPaddedSize, encryptAesEcb } from '../weixin/cdn.js';
+import { formatWeixinText } from '../weixin/format.js';
+
+function tempDir(t: TestContext): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-channel-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function configEnv(t: TestContext, overrides: Record<string, string> = {}) {
+  const names = Object.keys(process.env).filter((key) => /^(AGY_FEISHU_|CODEX_FEISHU_|TELEGRAM_|DINGTALK_|WEIXIN_)/.test(key));
+  const dir = tempDir(t);
+  const vars: Record<string, string> = {
+    WEIXIN_CREDENTIAL_FILE: path.join(dir, 'agy.json'),
+    WEIXIN_CODEX_CREDENTIAL_FILE: path.join(dir, 'codex.json'),
+    ...overrides,
+  };
+  const keys = new Set([...names, ...Object.keys(vars)]);
+  const previous = [...keys].map((key) => [key, process.env[key]] as const);
+  for (const key of keys) delete process.env[key];
+  Object.assign(process.env, vars);
+  t.after(() => previous.forEach(([key, value]) => {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }));
+  return dir;
+}
+
+const loadTestConfig = (requireChannel: 'any' | 'dingtalk' | 'weixin' = 'any') =>
+  loadConfig({ envFile: '/nonexistent/.env', requireChannel });
+
+test('loadConfig accepts standalone DingTalk and rejects partial and duplicate credentials', (t) => {
+  configEnv(t, {
+    DINGTALK_AGY_CLIENT_ID: '', DINGTALK_AGY_CLIENT_SECRET: '',
+    DINGTALK_CODEX_CLIENT_ID: '', DINGTALK_CODEX_CLIENT_SECRET: '',
+  });
+  process.env.DINGTALK_AGY_CLIENT_ID = 'app-agy';
+  const load = () => loadTestConfig('dingtalk');
+  assert.throws(load, /Incomplete DingTalk.*DINGTALK_CODEX_CLIENT_SECRET/);
+  process.env.DINGTALK_AGY_CLIENT_SECRET = 'agy-test-secret';
+  process.env.DINGTALK_CODEX_CLIENT_ID = 'app-agy';
+  process.env.DINGTALK_CODEX_CLIENT_SECRET = 'codex-test-secret';
+  assert.throws(load, /DINGTALK_AGY_CLIENT_ID and DINGTALK_CODEX_CLIENT_ID must be distinct/);
+  process.env.DINGTALK_CODEX_CLIENT_ID = 'app-codex';
+  const cfg = load();
+  assert.equal(cfg.dingtalkEnabled, true);
+  assert.equal(cfg.feishuEnabled, false);
+  assert.equal(cfg.telegramEnabled, false);
+  assert.equal(cfg.weixinEnabled, false);
+  assert.equal(cfg.dingtalk?.agyBot.robotCode, 'app-agy');
+  assert.equal(cfg.dingtalk?.cardContentKey, 'content');
+});
+
+test('attachment validation blocks WeChat credentials, cursors and OpenClaw WeChat data', (t) => {
+  const dir = tempDir(t);
+  for (const name of [
+    'weixin-bot.json', 'weixin-codex-bot.json', 'weixin-sync-buf.json',
+    'weixin-codex-sync-buf.json', '.openclaw/openclaw-weixin/accounts/example.json',
+  ]) {
+    const file = path.join(dir, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '{}');
+    assert.deepEqual(validateSendableFilePath(file).ok, false, name);
+  }
+  const alias = path.join(dir, 'attachment.json');
+  fs.symlinkSync(path.join(dir, 'weixin-bot.json'), alias);
+  assert.equal(validateSendableFilePath(alias).ok, false);
+  const file = path.join(dir, 'large.dat');
+  fs.closeSync(fs.openSync(file, 'w'));
+  assert.match((validateSendableFilePath(file) as { reason: string }).reason, /空文件无法上传/);
+  fs.truncateSync(file, 21 * 1024 * 1024);
+  assert.equal(validateSendableFilePath(file).ok, true);
+  assert.match((validateSendableFilePath(file, [], 20 * 1024 * 1024) as { reason: string }).reason, /文件超过 20MB 上限/);
+});
+
+test('loadConfig accepts standalone WeChat, requires an opt-in token, and honors disable and overrides', (t) => {
+  const dir = configEnv(t, { WEIXIN_ENABLED: 'true', WEIXIN_BOT_TOKEN: '', WEIXIN_CODEX_BOT_TOKEN: '', WEIXIN_BASE_URL: '' });
+  assert.throws(() => loadTestConfig(), /WEIXIN_ENABLED.*npm run weixin-login/);
+  process.env.WEIXIN_BOT_TOKEN = 'env-token';
+  let cfg = loadTestConfig('weixin');
+  assert.equal(cfg.weixinEnabled, true);
+  assert.equal(cfg.weixin?.singleBotMode, true);
+  assert.equal(cfg.weixin?.agyBot.baseUrl, 'https://ilinkai.weixin.qq.com');
+  assert.equal(cfg.weixin?.agyBot.cdnBaseUrl, 'https://novac2c.cdn.weixin.qq.com/c2c');
+
+  fs.writeFileSync(path.join(dir, 'agy.json'), JSON.stringify({
+    botToken: 'file-token', accountId: 'agy-account', userId: 'user-id', baseUrl: 'https://paired.example',
+  }));
+  fs.writeFileSync(path.join(dir, 'codex.json'), JSON.stringify({ botToken: 'secondary-token', baseUrl: 'https://codex.example' }));
+  assert.equal(validateSendableFilePath(path.join(dir, 'agy.json'), cfg.blockedPathPatterns).ok, false);
+  cfg = loadTestConfig();
+  assert.equal(cfg.weixin?.agyBot.token, 'env-token');
+  assert.equal(cfg.weixin?.agyBot.baseUrl, 'https://paired.example');
+  assert.equal(cfg.weixin?.agyBot.accountId, 'agy-account');
+  assert.equal(cfg.weixin?.agyBot.userId, 'user-id');
+  assert.equal(cfg.weixin?.codexBot?.baseUrl, 'https://codex.example');
+  assert.equal(cfg.weixin?.singleBotMode, false);
+
+  delete process.env.WEIXIN_BOT_TOKEN;
+  delete process.env.WEIXIN_ENABLED;
+  process.env.WEIXIN_BASE_URL = 'https://override.example';
+  cfg = loadTestConfig();
+  assert.equal(cfg.weixin?.agyBot.token, 'file-token');
+  assert.equal(cfg.weixin?.codexBot?.baseUrl, 'https://override.example');
+  process.env.WEIXIN_CODEX_BOT_TOKEN = 'file-token';
+  assert.throws(() => loadTestConfig(), /distinct WeChat bot tokens/);
+
+  process.env.WEIXIN_ENABLED = 'false';
+  fs.writeFileSync(path.join(dir, 'agy.json'), 'invalid json');
+  assert.throws(() => loadTestConfig('weixin'), /disabled/);
+  assert.throws(() => loadTestConfig(), /Feishu\/Lark, Telegram, DingTalk, or WeChat/);
+  assert.equal(loadConfig({ envFile: '/nonexistent/.env', requireBothApps: false }).weixinEnabled, false);
+});
+
+const dingBot = { id: 'agy' as const, name: 'Agy (Test)', clientId: 'app-key', clientSecret: 'app-secret' };
+const dingGroup: DingTalkRobotPayload = {
+  conversationId: 'group-id', conversationType: '2', msgId: 'msg-id', msgtype: 'text',
+  senderStaffId: 'staff-id', senderId: 'union-id', senderNick: 'Alice', isInAtList: false,
+  text: { content: ' @Agy (Test) 任务 ' }, robotCode: 'agy-robot',
+};
+const dingDm: DingTalkRobotPayload = {
+  ...dingGroup, conversationId: 'dm-id', conversationType: '1', senderStaffId: undefined,
+};
+
+test('DingTalk normalizes mentioned group text, direct rich text and audio recognition', () => {
+  assert.deepEqual(normalizeDingTalkRobotMessage(dingGroup, 'agy', dingBot.name), {
+    channel: 'dingtalk', botId: 'agy', chatId: 'group-id', messageId: 'msg-id', chatType: 'group',
+    senderUserId: 'staff-id', senderOpenId: 'staff-id', senderUnionId: 'union-id',
+    senderDisplayName: 'Alice', senderType: 'user', messageType: 'text', text: '任务',
+    mentionedSelf: true, mentions: [],
+  });
+  const rich = normalizeDingTalkRobotMessage({
+    ...dingDm, msgtype: 'richText', content: { richText: [{ text: 'first ' }, { type: 'picture' }, { text: 'second' }] },
+  }, 'codex', 'Codex');
+  assert.equal(rich?.chatType, 'p2p');
+  assert.equal(rich?.senderOpenId, 'union-id');
+  assert.equal(rich?.mentionedSelf, true);
+  assert.equal(rich?.text, 'first second');
+  const audio = normalizeDingTalkRobotMessage({ ...dingDm, msgtype: 'audio', content: { recognition: ' speech ' } }, 'agy', dingBot.name);
+  assert.equal(audio?.text, 'speech');
+  assert.equal(normalizeDingTalkRobotMessage({ ...dingGroup, msgtype: 'picture' }, 'agy', dingBot.name), null);
+  assert.equal(normalizeDingTalkRobotMessage({ ...dingGroup, conversationType: 'unknown' }, 'agy', dingBot.name), null);
+});
+
+interface HttpCall {
+  url: URL;
+  method?: string;
+  headers: Headers;
+  body: unknown;
+  signal?: AbortSignal | null;
+}
+
+function mockFetch(handler: (call: HttpCall) => Response | Promise<Response>) {
+  const calls: HttpCall[] = [];
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const call = {
+      url: new URL(String(input)),
+      method: init?.method,
+      headers: new Headers(init?.headers),
+      body: typeof init?.body === 'string' ? JSON.parse(init.body) as unknown : init?.body,
+      signal: init?.signal,
+    };
+    calls.push(call);
+    return handler(call);
+  };
+  return { calls, fetchImpl };
+}
+
+const json = (value: object): Response => Response.json(value);
+const dingToken = () => json({ accessToken: 'token+/=', expireIn: 7200 });
+
+test('DingTalk uses accessToken with camelCase fields, coalesces refreshes and retries transient errors', async (t) => {
+  const now = t.mock.method(Date, 'now', () => 10_000);
+  const { calls, fetchImpl } = mockFetch(() => calls.length === 1 ? new Response('', { status: 503 }) : dingToken());
+  const cache = new DingTalkTokenCache('client-id', 'client-secret', fetchImpl);
+  assert.deepEqual(await Promise.all([cache.getAccessToken(), cache.getAccessToken()]), ['token+/=', 'token+/=']);
+  assert.equal(await cache.getAccessToken(), 'token+/=');
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    assert.equal(call.url.href, 'https://api.dingtalk.com/v1.0/oauth2/accessToken');
+    assert.equal(call.method, 'POST');
+    assert.deepEqual(call.body, { appKey: 'client-id', appSecret: 'client-secret' });
+  }
+  now.mock.mockImplementation(() => 10_000 + (7200 - 300) * 1000);
+  await cache.getAccessToken();
+  assert.equal(calls.length, 3);
+});
+
+function fakeDingStream(t: TestContext) {
+  const orders: string[] = [];
+  const stream = new DWClient({ clientId: 'stream-id', clientSecret: 'stream-secret', keepAlive: true });
+  t.mock.method(stream, 'connect', async () => { orders.push('connect'); });
+  t.mock.method(stream, 'disconnect', () => { orders.push('disconnect'); });
+  const ack = t.mock.method(stream, 'socketCallBackResponse', () => { orders.push('ack'); });
+  const emit = (payload: DingTalkRobotPayload) => stream.emit(TOPIC_ROBOT, {
+    headers: { messageId: 'callback-id' }, data: JSON.stringify(payload),
+  });
+  return { createStreamClient: () => stream, orders, ack, emit };
+}
+
+test('DingTalk acknowledges Stream callbacks before dispatch and uses only fresh session webhooks', async (t) => {
+  const stream = fakeDingStream(t);
+  const { calls, fetchImpl } = mockFetch(({ url }) => {
+    if (url.pathname.endsWith('/accessToken')) return dingToken();
+    if (url.hostname === 'webhook.example') return json({ errcode: 0 });
+    return json({ processQueryKey: 'openapi-id' });
+  });
+  const client = new DingTalkBotClient(dingBot, { ...stream, fetchImpl });
+  t.after(() => client.stop());
+  assert.deepEqual(await client.init(), { clientId: 'app-key', displayName: 'Agy (Test)' });
+  await client.start(async () => { stream.orders.push('handler'); });
+  assert.equal(client.supportsCardEdit, false);
+  const fresh = { sessionWebhook: 'https://webhook.example/session', sessionWebhookExpiredTime: Date.now() + 120_000 };
+  stream.emit({ ...dingGroup, ...fresh });
+  assert.deepEqual(stream.orders, ['connect', 'ack', 'handler']);
+  assert.deepEqual(stream.ack.mock.calls[0].arguments, ['callback-id', { status: 200, body: 'ok' }]);
+  await client.sendMarkdownCard('group-id', 'result', { title: 'Title', footer: 'Footer' });
+  assert.equal(calls[1].url.href, fresh.sessionWebhook);
+  assert.deepEqual(calls[1].body, { msgtype: 'markdown', markdown: { title: 'Title', text: '**Title**\n\nresult\n\nFooter' } });
+
+  await sendSessionWebhookMarkdown(fresh.sessionWebhook, 'title', 'body', ['staff-id'], fetchImpl);
+  assert.deepEqual(calls[2].body, {
+    msgtype: 'markdown', markdown: { title: 'title', text: 'body' }, at: { atUserIds: ['staff-id'], isAtAll: false },
+  });
+  stream.emit({ ...dingGroup, ...fresh, sessionWebhookExpiredTime: Date.now() + 30_000 });
+  assert.deepEqual(await client.sendText('group-id', 'fallback'), ['openapi-id']);
+  assert.equal(calls[3].url.pathname, '/v1.0/robot/groupMessages/send');
+  assert.equal(calls[3].headers.get('x-acs-dingtalk-access-token'), 'token+/=');
+  assert.deepEqual(calls[3].body, {
+    robotCode: 'agy-robot', openConversationId: 'group-id', msgKey: 'sampleMarkdown',
+    msgParam: JSON.stringify({ title: 'Agy (Test)', text: 'fallback' }),
+  });
+  stream.emit(dingDm);
+  await client.sendText('dm-id', 'direct');
+  assert.equal(calls[4].url.pathname, '/v1.0/robot/oToMessages/batchSend');
+  assert.deepEqual((calls[4].body as { userIds: string[] }).userIds, ['union-id']);
+  client.stop();
+  assert.equal(stream.orders.at(-1), 'disconnect');
+});
+
+test('DingTalk delivers cards to group and DM and streams full Markdown through finalization', async (t) => {
+  const stream = fakeDingStream(t);
+  const { calls, fetchImpl } = mockFetch(({ url }) => url.pathname.endsWith('/accessToken') ? dingToken() : json({ success: true }));
+  const client = new DingTalkBotClient({ ...dingBot, cardTemplateId: 'template' }, { ...stream, fetchImpl, cardContentKey: 'markdown' });
+  t.after(() => client.stop());
+  await client.start(async () => undefined);
+  stream.emit(dingGroup);
+  stream.emit(dingDm);
+  assert.equal(client.supportsCardEdit, true);
+  const [groupId] = await client.sendMarkdownCard('group-id', 'progress');
+  const [dmId] = await client.sendMarkdownCard('dm-id', 'progress');
+  assert.match(groupId, /^[0-9a-f-]{36}$/);
+  assert.notEqual(groupId, dmId);
+  assert.equal(calls[1].url.pathname, '/v1.0/card/instances/createAndDeliver');
+  assert.deepEqual(calls[1].body, {
+    cardTemplateId: 'template', outTrackId: groupId, callbackType: 'STREAM',
+    cardData: { cardParamMap: { markdown: 'progress', flowStatus: '2' } },
+    openSpaceId: 'dtv1.card//IM_GROUP.group-id', imGroupOpenSpaceModel: { supportForward: true },
+    imGroupOpenDeliverModel: { robotCode: 'agy-robot' },
+  });
+  assert.deepEqual(calls[2].body, {
+    cardTemplateId: 'template', outTrackId: dmId, callbackType: 'STREAM',
+    cardData: { cardParamMap: { markdown: 'progress', flowStatus: '2' } },
+    openSpaceId: 'dtv1.card//IM_ROBOT.union-id', imRobotOpenSpaceModel: { supportForward: true },
+    imRobotOpenDeliverModel: { spaceType: 'IM_ROBOT', robotCode: 'agy-robot' },
+  });
+  assert.equal(await client.updateMarkdownCard(groupId, 'working', { template: 'wathet' }), true);
+  assert.equal(await client.updateMarkdownCard(groupId, 'failed', { template: 'red' }), true);
+  for (const [index, last] of [[3, false], [4, true]] as const) {
+    const call = calls[index];
+    assert.equal(call.method, 'PUT');
+    assert.equal(call.url.pathname, '/v1.0/card/streaming');
+    const { guid, ...body } = call.body as { guid: string };
+    assert.match(guid, /^[0-9a-f-]{36}$/);
+    assert.deepEqual(body, {
+      outTrackId: groupId, key: 'markdown', content: last ? 'failed' : 'working', isFull: true,
+      isFinalize: last, isError: last,
+    });
+  }
+  assert.equal(await client.updateMarkdownCard(groupId, 'closed'), false);
+  assert.equal(calls.length, 5);
+});
+
+test('DingTalk falls back from failed cards and sends multipart images and files with OpenAPI', async (t) => {
+  const dir = tempDir(t);
+  const stream = fakeDingStream(t);
+  const { calls, fetchImpl } = mockFetch(async ({ url, body }) => {
+    if (url.pathname.endsWith('/accessToken')) return dingToken();
+    if (url.pathname.endsWith('/createAndDeliver')) return new Response('', { status: 403 });
+    if (url.pathname === '/media/upload') {
+      assert.equal(url.searchParams.get('access_token'), 'token+/=');
+      const part = (body as FormData).get('media');
+      assert.ok(part instanceof Blob);
+      const mediaType = url.searchParams.get('type');
+      assert.equal((part as File).name, mediaType === 'image' ? 'preview.png' : 'report.pdf');
+      assert.equal(await part.text(), 'attachment');
+      return json({ errcode: 0, media_id: `${mediaType}-media` });
+    }
+    return json({});
+  });
+  const client = new DingTalkBotClient({ ...dingBot, cardTemplateId: 'template' }, { ...stream, fetchImpl });
+  t.after(() => client.stop());
+  await client.start(async () => undefined);
+  stream.emit({ ...dingGroup, sessionWebhook: 'https://webhook.example/fresh', sessionWebhookExpiredTime: Date.now() + 120_000 });
+  stream.emit(dingDm);
+  await client.sendText('group-id', 'fallback after card failure');
+  assert.equal(calls[2].url.href, 'https://webhook.example/fresh');
+  for (const [chat, fileName, endpoint, msgKey, params] of [
+    ['group-id', 'preview.png', '/v1.0/robot/groupMessages/send', 'sampleImageMsg', { photoURL: 'image-media' }],
+    ['dm-id', 'report.pdf', '/v1.0/robot/oToMessages/batchSend', 'sampleFile', { mediaId: 'file-media', fileName: 'report.pdf', fileType: 'pdf' }],
+  ] as const) {
+    const file = path.join(dir, fileName);
+    fs.writeFileSync(file, 'attachment');
+    assert.equal((await client.sendLocalFile(chat, file)).ok, true);
+    const request = calls.at(-1)!;
+    assert.equal(request.url.pathname, endpoint);
+    const body = request.body as { msgKey: string; msgParam: string };
+    assert.equal(body.msgKey, msgKey);
+    assert.deepEqual(JSON.parse(body.msgParam), params);
+  }
+});
+
+test('WeChat preserves uint64 identifiers and ignores key-like text in escaped JSON strings', () => {
+  const text = 'escaped quote: "message_id": 18446744073709551615, backslash: \\';
+  const raw = '{"message_id":18446744073709551615,"msg_id":1,"n":42,' +
+    '"item":{"s\\u0076r_id":9007199254740993},"text":' + JSON.stringify(text) + '}';
+  assert.deepEqual(parseWeixinApiJson(raw), {
+    message_id: '18446744073709551615', msg_id: '1', n: 42, item: { svr_id: '9007199254740993' }, text,
+  });
+});
+
+test('WeChat AES-128-ECB adds PKCS7 padding including a full block at exact boundaries', () => {
+  const key = Buffer.from('000102030405060708090a0b0c0d0e0f', 'hex');
+  const data = Buffer.from('00112233445566778899aabbccddeeff', 'hex');
+  const cipher = encryptAesEcb(data, key);
+  assert.equal(cipher.subarray(0, 16).toString('hex'), '69c4e0d86a7b0430d8cdb78070b4c55a');
+  for (const [size, padded] of [[0, 16], [15, 16], [16, 32], [17, 32], [32, 48]]) {
+    assert.equal(aesEcbPaddedSize(size), padded);
+    assert.equal(encryptAesEcb(Buffer.alloc(size), key).length, padded);
+  }
+});
+
+test('WeChat formats Markdown as readable text and preserves code and literal mention names', () => {
+  const code = '```ts\n# literal **code** _name_\n```';
+  assert.equal(
+    formatWeixinText('# Title ###\n**strong** and _plain_ [docs](https://example.org/a_(b))\n' + code,
+      '**done**', '[Codex]\n'),
+    '[Codex]\nTitle\nstrong and plain docs (https://example.org/a_(b))\n' + code + '\n\ndone',
+  );
+  assert.equal(formatPlainAtMentions('@Codex `@Codex`', [{ names: ['Codex'], displayName: 'Engineer $1' }]), '@Engineer $1 `@Codex`');
+});
+
+const wxInbound: WeixinMessage = {
+  message_id: '18446744073709551615', message_type: 1, from_user_id: 'user@im.wechat',
+  context_token: 'test-context', item_list: [{ type: 1, text_item: { text: 'task' } }],
+};
+
+test('WeChat accepts user text and transcribed voice with quotes, and ignores bot messages', () => {
+  const incoming = normalizeWeixinMessage(wxInbound, 'agy');
+  assert.deepEqual(incoming, {
+    channel: 'weixin', botId: 'agy', messageId: '18446744073709551615',
+    chatId: 'user@im.wechat', chatType: 'p2p', senderUserId: 'user@im.wechat', senderOpenId: 'user@im.wechat',
+    senderType: 'user', mentionedSelf: true, mentions: [], messageType: 'text', text: 'task',
+  });
+  assert.equal(normalizeWeixinMessage({ ...wxInbound, message_type: 2 }, 'agy'), null);
+  assert.equal(normalizeWeixinMessage({ ...wxInbound, from_user_id: '' }, 'agy'), null);
+  const quotedVoice = normalizeWeixinMessage({
+    ...wxInbound, message_id: undefined, create_time_ms: 42,
+    item_list: [{ type: 3, voice_item: { text: 'voice text' }, ref_msg: { title: 'quoted text' } }],
+  }, 'codex');
+  assert.equal(quotedVoice?.messageId, 'user@im.wechat:42');
+  assert.equal(quotedVoice?.text, 'voice text\n[引用] quoted text');
+  assert.equal(normalizeWeixinMessage({ ...wxInbound, message_id: undefined, msg_id: 123 }, 'agy')?.messageId, '123');
+});
+
+const wxBaseInfo = { channel_version: '2.4.10', bot_agent: 'im-agy-codex-bridge/1.2.0' };
+const wxUser = wxInbound.from_user_id!;
+
+function wxBotConfig(dir: string): WeixinBotConfig {
+  return {
+    id: 'agy', name: 'Antigravity', token: 'test-token', baseUrl: 'https://ilink.example',
+    cdnBaseUrl: 'https://cdn.example/c2c', syncBufFile: path.join(dir, 'state', 'cursor.json'),
+  };
+}
+
+function abortedFetch(call: HttpCall): Promise<Response> {
+  return new Promise((_, reject) => {
+    if (call.signal?.aborted) reject(call.signal.reason);
+    else call.signal?.addEventListener('abort', () => reject(call.signal?.reason), { once: true });
+  });
+}
+
+async function eventually(predicate: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (predicate()) return;
+    await delay(5);
+  }
+  assert.fail('Timed out waiting for expected calls');
+}
+
+test('WeChat polls with wire headers, resumes its saved cursor, and uses context for replies and typing', async (t) => {
+  const config = wxBotConfig(tempDir(t));
+  let polls = 0;
+  const { calls, fetchImpl } = mockFetch((call) => {
+    switch (call.url.pathname) {
+      case '/ilink/bot/getupdates':
+        if (++polls === 1) return json({ ret: 0, get_updates_buf: 'new-cursor', msgs: [wxInbound] });
+        return abortedFetch(call);
+      case '/ilink/bot/getconfig':
+        return json({ ret: 0, typing_ticket: 'ticket' });
+      case '/ilink/bot/sendmessage':
+        return new Response('{"ret":0,"message_id":18446744073709551613}');
+      default:
+        return json({ ret: 0 });
+    }
+  });
+  const client = new WeixinBotClient(config, { fetchImpl });
+  t.after(() => client.stop());
+  const inbound: IncomingMessage[] = [];
+  await client.start(async (msg) => { inbound.push(msg); });
+  await eventually(() => polls === 2);
+  assert.equal(inbound[0]?.messageId, wxInbound.message_id);
+  assert.deepEqual(JSON.parse(fs.readFileSync(config.syncBufFile, 'utf8')), { get_updates_buf: 'new-cursor' });
+  assert.equal(fs.statSync(config.syncBufFile).mode & 0o777, 0o600);
+  assert.deepEqual(calls[1].body, { get_updates_buf: '', base_info: wxBaseInfo });
+  assert.deepEqual(calls[2].body, { get_updates_buf: 'new-cursor', base_info: wxBaseInfo });
+  assert.equal(calls[1].headers.get('iLink-App-Id'), 'bot');
+  assert.equal(calls[1].headers.get('iLink-App-ClientVersion'), '132106');
+  assert.equal(calls[1].headers.get('AuthorizationType'), 'ilink_bot_token');
+  assert.equal(calls[1].headers.get('Authorization'), 'Bearer test-token');
+  assert.equal(calls[1].headers.get('Content-Type'), 'application/json');
+  const uin = Buffer.from(calls[1].headers.get('X-WECHAT-UIN')!, 'base64').toString('utf8');
+  assert.match(uin, /^\d+$/);
+  assert.ok(Number(uin) <= 0xffffffff);
+
+  await Promise.all([client.sendTyping(wxUser, true), client.sendTyping(wxUser, false)]);
+  assert.deepEqual(calls.filter((call) => call.url.pathname.endsWith('/getconfig')).map((call) => call.body), [
+    { ilink_user_id: wxUser, context_token: 'test-context', base_info: wxBaseInfo },
+  ]);
+  assert.deepEqual(calls.filter((call) => call.url.pathname.endsWith('/sendtyping')).map((call) => call.body), [
+    { ilink_user_id: wxUser, typing_ticket: 'ticket', status: 1, base_info: wxBaseInfo },
+    { ilink_user_id: wxUser, typing_ticket: 'ticket', status: 2, base_info: wxBaseInfo },
+  ]);
+  const codex = createWeixinAgentMessenger(client, 'codex', 'Engineer', '[Codex]');
+  assert.equal(codex.id, 'codex');
+  assert.equal(codex.displayName, 'Engineer');
+  assert.equal(codex.supportsCardEdit, false);
+  assert.equal(codex.suppressInitialProgressMessage, true);
+  assert.equal(await codex.updateMarkdownCard('old', 'new'), false);
+  assert.deepEqual(await codex.sendMarkdownCard(wxUser, '## Answer', { footer: 'Done' }), ['18446744073709551613']);
+  const message = calls.at(-1)!.body as { msg: WeixinMessage; base_info: object };
+  assert.ok(message.msg.client_id);
+  assert.deepEqual(message, { msg: {
+    from_user_id: '', to_user_id: wxUser, client_id: message.msg.client_id,
+    message_type: 2, message_state: 2, context_token: 'test-context',
+    item_list: [{ type: 1, text_item: { text: '[Codex]\nAnswer\n\nDone' } }],
+  }, base_info: wxBaseInfo });
+  const longIds = await client.sendText(wxUser, 'x'.repeat(3600));
+  assert.equal(longIds.length, 2);
+  const chunks = calls.slice(-2).map((call) => (call.body as typeof message).msg);
+  assert.notEqual(chunks[0].client_id, chunks[1].client_id);
+  const texts = chunks.map((msg) => msg.item_list?.[0].text_item?.text ?? '');
+  assert.ok(texts.every((text) => text.length <= 3500));
+  assert.equal(texts.join(''), 'x'.repeat(3600));
+
+  await client.stop();
+  const restarted = new WeixinBotClient(config, { fetchImpl });
+  t.after(() => restarted.stop());
+  await restarted.start(async () => assert.fail('Polling a saved cursor must not replay the old message'));
+  await eventually(() => polls === 3);
+  assert.deepEqual(calls.at(-1)?.body, { get_updates_buf: 'new-cursor', base_info: wxBaseInfo });
+  await restarted.stop();
+  assert.deepEqual(calls.filter((call) => call.url.pathname.includes('/msg/')).map((call) => call.url.pathname), [
+    '/ilink/bot/msg/notifystart', '/ilink/bot/msg/notifystop',
+    '/ilink/bot/msg/notifystart', '/ilink/bot/msg/notifystop',
+  ]);
+});
+
+test('WeChat returns an empty successful batch when a long poll times out', async () => {
+  const { fetchImpl } = mockFetch(abortedFetch);
+  const opts = { baseUrl: 'https://ilink.example', longPollTimeoutMs: 5, fetchImpl };
+  assert.deepEqual(await getWeixinUpdates(opts, 'existing'), { ret: 0, msgs: [], get_updates_buf: 'existing' });
+});
+
+test('WeChat cools down after session expiry from errcode or ret and can stop during cooldown', async (t) => {
+  for (const response of [{ errcode: -14 }, { ret: -14 }]) {
+    const { calls, fetchImpl } = mockFetch(({ url }) => url.pathname.endsWith('/getupdates') ? json(response) : json({}));
+    const client = new WeixinBotClient(wxBotConfig(tempDir(t)), { fetchImpl });
+    t.after(() => client.stop());
+    const warn = t.mock.method(console, 'warn', () => undefined);
+    await client.start(async () => assert.fail('Expired polling must not dispatch a message'));
+    await eventually(() => warn.mock.callCount() === 1);
+    assert.match(String(warn.mock.calls[0].arguments[0]), /Session expired \(-14\).*npm run weixin-login/);
+    await delay(25);
+    assert.equal(calls.filter((call) => call.url.pathname.endsWith('/getupdates')).length, 1);
+    await client.stop();
+    assert.equal(calls.at(-1)?.url.pathname, '/ilink/bot/msg/notifystop');
+    warn.mock.restore();
+  }
+});
+
+test('WeChat uploads AES-ECB media to the CDN and sends compatible image, video and file items', async (t) => {
+  const plaintext = Buffer.from('synthetic attachment');
+  const dir = tempDir(t);
+  const config = wxBotConfig(dir);
+  const { calls, fetchImpl } = mockFetch(({ url }) => {
+    if (url.pathname.endsWith('/getupdates')) {
+      const polls = calls.filter((call) => call.url.pathname.endsWith('/getupdates'));
+      if (polls.length === 1) return json({ ret: 0, msgs: [wxInbound] });
+      return abortedFetch(polls.at(-1)!);
+    }
+    if (url.pathname.endsWith('/getuploadurl')) {
+      return calls.filter((call) => call.url.pathname.endsWith('/getuploadurl')).length === 1
+        ? json({ upload_full_url: ' https://upload.example/full ' })
+        : json({ upload_param: 'upload+/=' });
+    }
+    if (url.hostname === 'upload.example' || url.hostname === 'cdn.example') {
+      const attempts = calls.filter((call) => call.url.hostname === 'upload.example');
+      if (url.hostname === 'upload.example' && attempts.length === 1) return new Response('', { status: 503 });
+      return new Response('', { headers: { 'x-encrypted-param': 'download+/=' } });
+    }
+    return json({ ret: 0 });
+  });
+  const client = new WeixinBotClient(config, { fetchImpl });
+  t.after(() => client.stop());
+  let ready = false;
+  await client.start(async () => { ready = true; });
+  await eventually(() => ready);
+
+  for (const [fileName, mediaType, itemType] of [['image.png', 1, 2], ['movie.webm', 2, 5], ['report.pdf', 3, 4]] as const) {
+    const file = path.join(dir, fileName);
+    fs.writeFileSync(file, plaintext);
+    const start = calls.length;
+    assert.equal((await client.sendLocalFile(wxUser, file)).ok, true);
+    const [presign, ...rest] = calls.slice(start);
+    const req = presign.body as { aeskey: string; filekey: string; [key: string]: unknown };
+    assert.match(req.aeskey, /^[a-f0-9]{32}$/);
+    assert.match(req.filekey, /^[a-f0-9]{32}$/);
+    assert.deepEqual(req, {
+      filekey: req.filekey, aeskey: req.aeskey, media_type: mediaType, to_user_id: wxUser,
+      rawsize: plaintext.length, rawfilemd5: createHash('md5').update(plaintext).digest('hex'),
+      filesize: 32, no_need_thumb: true, base_info: wxBaseInfo,
+    });
+
+    const send = rest.pop()!;
+    assert.equal(rest.length, mediaType === 1 ? 2 : 1);
+    for (const upload of rest) {
+      assert.equal(upload.method, 'POST');
+      assert.equal(upload.headers.get('Content-Type'), 'application/octet-stream');
+      const decipher: ReturnType<typeof createDecipheriv> = createDecipheriv('aes-128-ecb', Buffer.from(req.aeskey, 'hex'), null);
+      assert.deepEqual(Buffer.concat([decipher.update(upload.body as Uint8Array), decipher.final()]), plaintext);
+      if (mediaType === 1) assert.equal(upload.url.href, 'https://upload.example/full');
+      else assert.equal(upload.url.href, `https://cdn.example/c2c/upload?encrypted_query_param=upload%2B%2F%3D&filekey=${req.filekey}`);
+    }
+    const { msg } = send.body as { msg: WeixinMessage };
+    const media = { encrypt_query_param: 'download+/=', aes_key: Buffer.from(req.aeskey, 'utf8').toString('base64'), encrypt_type: 1 };
+    assert.equal(msg.context_token, 'test-context');
+    assert.deepEqual(msg.item_list, itemType === 2 ? [{ type: 2, image_item: { media, mid_size: 32 } }] :
+      itemType === 5 ? [{ type: 5, video_item: { media, video_size: 32 } }] :
+        [{ type: 4, file_item: { media, file_name: fileName, len: String(plaintext.length) } }]);
+  }
+  await client.stop();
+});
+
+test('compiled QR login renders terminal QR and follows redirect, verification and expiry before saving credentials', async (t) => {
+  const dir = tempDir(t);
+  const logged = t.mock.method(console, 'log', () => undefined);
+  let qrRequests = 0;
+  const { calls, fetchImpl } = mockFetch(({ url }) => {
+    if (url.pathname.endsWith('/get_bot_qrcode')) return json({ qrcode: `qr-${++qrRequests}`, qrcode_img_content: 'https://wx.example/qr' });
+    if (url.searchParams.get('qrcode') === 'qr-1') return json({ status: 'expired' });
+    if (url.hostname === 'login.example') return json({ status: 'scaned_but_redirect', redirect_host: 'redirect.example' });
+    if (!url.searchParams.get('verify_code')) return json({ status: 'need_verifycode' });
+    return json({ status: 'confirmed', bot_token: 'paired-test-token', ilink_bot_id: 'account', ilink_user_id: 'user' });
+  });
+  const credentialFile = path.join(dir, 'subdir', 'credential.json');
+  const credentials = await runWeixinLogin({
+    id: 'codex', baseUrl: 'https://login.example', credentialFile, fetchImpl, askVerifyCode: async () => '123 456',
+  });
+  assert.equal(qrRequests, 2);
+  assert.match(String(logged.mock.calls[0].arguments[0]), /\u001b\[/);
+  assert.equal(logged.mock.calls[1].arguments[0], 'https://wx.example/qr');
+  assert.equal(calls[0].method, 'POST');
+  assert.equal(calls[0].url.searchParams.get('bot_type'), '3');
+  assert.deepEqual(calls[0].body, { local_token_list: [] });
+  assert.equal(calls.at(-1)?.method, 'GET');
+  assert.equal(calls.at(-1)?.url.searchParams.get('verify_code'), '123 456');
+  assert.equal(calls.at(-1)?.headers.get('AuthorizationType'), null);
+  assert.equal(calls.at(-1)?.headers.get('iLink-App-ClientVersion'), '132106');
+  assert.equal(credentials.baseUrl, 'https://redirect.example');
+  assert.deepEqual(JSON.parse(fs.readFileSync(credentialFile, 'utf8')), credentials);
+  assert.equal(fs.statSync(credentialFile).mode & 0o777, 0o600);
+  assert.ok(logged.mock.calls.some((call) => String(call.arguments[0]).includes('WEIXIN_ALLOWED_USER_IDS=user')));
+  assert.ok(logged.mock.calls.every((call) => !String(call.arguments[0]).includes('paired-test-token')));
+});
+
+test('DingTalk relays group work locally using the peer bot robot code and keeps channel sessions isolated', async (t) => {
+  const dir = configEnv(t, {
+    DINGTALK_AGY_CLIENT_ID: 'agy-client', DINGTALK_AGY_CLIENT_SECRET: 'synthetic',
+    DINGTALK_CODEX_CLIENT_ID: 'codex-client', DINGTALK_CODEX_CLIENT_SECRET: 'synthetic',
+    DINGTALK_CODEX_ROBOT_CODE: 'codex-robot', DINGTALK_CODEX_BOT_NAME: 'Engineer',
+    DINGTALK_ALLOWED_CHAT_IDS: 'group-id', DINGTALK_ALLOWED_USER_IDS: 'staff-id',
+    WEIXIN_BOT_TOKEN: 'primary-token', WEIXIN_ALLOWED_USER_IDS: 'staff-id',
+  });
+  const config = loadTestConfig();
+  const stateStore = new StateStore(path.join(dir, 'bridge.json'), dir);
+  const groupConversationIds = new Set<string>();
+  const { calls, fetchImpl } = mockFetch(({ url }) => (
+    url.pathname.endsWith('/accessToken') ? dingToken() : json({ processQueryKey: 'test-id' })
+  ));
+  const agyStream = fakeDingStream(t);
+  const codexStream = fakeDingStream(t);
+  const agyBot = new DingTalkBotClient(config.dingtalk!.agyBot, { ...agyStream, groupConversationIds, fetchImpl });
+  const codexBot = new DingTalkBotClient(config.dingtalk!.codexBot, { ...codexStream, groupConversationIds, fetchImpl });
+  t.after(() => { agyBot.stop(); codexBot.stop(); });
+
+  const runs: string[] = [];
+  const orchestrator = new Orchestrator({
+    config, stateStore, agyBot, codexBot,
+    agyRunner: { async run(input) {
+      runs.push(`agy:${input.channel}:${input.prompt}`);
+      assert.match(buildAgyPrompt(input, config), /钉钉.*\n[\s\S]*@Engineer/);
+      return { replyText: '@Codex implement the task' };
+    } },
+    codexRunner: {
+      async run(input) {
+        runs.push(`codex:${input.sessionKey}:${input.senderRole}:${input.prompt}`);
+        assert.match(buildCodexPrompt(input, config), /你的身份: Engineer/);
+        return { replyText: 'Implemented', sessionName: 'dt-session' };
+      },
+      async closeSession() {},
+    },
+  });
+  await agyBot.start((msg) => orchestrator.handleIncomingMessage(msg));
+  await codexBot.start((msg) => orchestrator.handleIncomingMessage(msg));
+  agyStream.emit({ ...dingGroup, msgId: 'wrong-chat', conversationId: 'other-group' });
+  agyStream.emit({ ...dingGroup, msgId: 'wrong-user', senderStaffId: 'outside' });
+  agyStream.emit({ ...dingGroup, text: { content: '@Antigravity plan' } });
+  agyStream.emit({ ...dingGroup, text: { content: '@Antigravity plan' } });
+  await eventually(() => stateStore.getSession('dt:group-id').recentMessages.length === 3);
+  assert.deepEqual(runs, ['agy:dingtalk:plan', 'codex:dt:group-id:agy:implement the task']);
+  const openApi = calls.filter((call) => call.url.pathname === '/v1.0/robot/groupMessages/send');
+  assert.deepEqual(openApi.map((call) => (call.body as { robotCode: string }).robotCode),
+    ['agy-robot', 'agy-robot', 'codex-robot', 'codex-robot']);
+  assert.match(JSON.parse((openApi[1].body as { msgParam: string }).msgParam).text, /@Engineer implement/);
+  assert.equal(orchestrator.getSessionKey({ channel: 'weixin', chatId: 'group-id' }), 'wx:group-id');
+  assert.equal(orchestrator.getSessionKey({ channel: 'telegram', chatId: 'group-id' }), 'tg:group-id');
+  assert.equal(orchestrator.getSessionKey({ channel: 'feishu', chatId: 'group-id' }), 'group-id');
+  assert.deepEqual(stateStore.getSession('wx:group-id').recentMessages, []);
+});
+
+function recordingMessenger(id: BotId, channel: ChannelKind, suppressInitialProgressMessage = true) {
+  const sent: string[] = [];
+  const edits: string[] = [];
+  const typing: boolean[] = [];
+  const bot: BotMessenger = {
+    id, channel, displayName: id === 'agy' ? 'Antigravity' : 'Codex', supportsCardEdit: false,
+    suppressInitialProgressMessage,
+    async sendText(_chatId, text) { sent.push(text); return [`${id}:${sent.length}`]; },
+    async sendMarkdownCard(_chatId, text) { sent.push(text); return [`${id}:${sent.length}`]; },
+    async updateMarkdownCard(_messageId, text) { edits.push(text); return false; },
+    async sendTyping(_chatId, active) { typing.push(active); },
+    async sendLocalFile() { return { ok: true }; },
+    async addReaction() { return undefined; },
+    async removeReaction() {},
+  };
+  return { bot, sent, edits, typing };
+}
+
+test('Single-bot WeChat routes direct messages and explicit agent commands with native typing only', async (t) => {
+  const dir = configEnv(t, {
+    WEIXIN_BOT_TOKEN: 'primary-token', WEIXIN_CODEX_BOT_NAME: 'Build Engineer', WEIXIN_ALLOWED_USER_IDS: wxUser,
+  });
+  const config = loadTestConfig();
+  const stateStore = new StateStore(path.join(dir, 'state.json'), dir);
+  const agy = recordingMessenger('agy', 'weixin');
+  const codex = recordingMessenger('codex', 'weixin');
+  const prompts: string[] = [];
+  const orchestrator = new Orchestrator({
+    config, stateStore, agyBot: agy.bot, codexBot: codex.bot, singleBotMode: true,
+    maxProgressPatches: 0, progressPatchIntervalMs: 1,
+    agyRunner: { async run(input) {
+      prompts.push(`agy:${input.prompt}`);
+      assert.match(buildAgyPrompt(input, config), /微信纯文本.*\[SEND_FILE:/s);
+      input.onProgress?.({ statusLine: 'agy progress' });
+      return { replyText: 'Antigravity final' };
+    } },
+    codexRunner: {
+      async run(input) {
+        prompts.push(`codex:${input.prompt}`);
+        assert.match(buildCodexPrompt(input, config), /你的身份: Build Engineer/);
+        input.onProgress?.({ statusLine: 'codex progress', partialText: 'partial' });
+        return { replyText: 'Codex final', sessionName: 'wx-session' };
+      },
+      async closeSession() {},
+    },
+  });
+  const msg = normalizeWeixinMessage(wxInbound, 'agy')!;
+  await orchestrator.handleIncomingMessage({ ...msg, chatId: 'denied', senderUserId: undefined, senderOpenId: undefined });
+  for (const [i, text] of ['plain', '/CoDeX first\nline', '@codex second', '@Build Engineer third', '/agy fourth'].entries()) {
+    const input = { ...msg, messageId: String(i), text };
+    await orchestrator.handleIncomingMessage(input);
+    await orchestrator.handleIncomingMessage(input);
+    await eventually(() => agy.sent.length + codex.sent.length === i + 1 && [...agy.typing, ...codex.typing].length === 2 * (i + 1));
+  }
+  assert.deepEqual(prompts, ['agy:plain', 'codex:first\nline', 'codex:second', 'codex:third', 'agy:fourth']);
+  assert.deepEqual(agy.sent, ['Antigravity final', 'Antigravity final']);
+  assert.deepEqual(codex.sent, ['Codex final', 'Codex final', 'Codex final']);
+  assert.deepEqual(agy.typing, [true, false, true, false]);
+  assert.deepEqual(codex.typing, [true, false, true, false, true, false]);
+  assert.deepEqual([...agy.edits, ...codex.edits], []);
+  assert.deepEqual(stateStore.getSession(`dt:${wxUser}`).recentMessages, []);
+  assert.deepEqual(stateStore.getSession(`wx:${wxUser}`).recentMessages.filter((item) => item.senderRole === 'user')
+    .map((item) => item.text), ['plain', '/CoDeX first\nline', '@codex second', '@Build Engineer third', '/agy fourth']);
+
+  for (const [i, text] of ['/codex', '@codex', '/agy', '/help'].entries()) {
+    const command = { ...msg, messageId: `usage-${i}`, text };
+    await orchestrator.handleIncomingMessage(command);
+    await orchestrator.handleIncomingMessage(command);
+  }
+  assert.equal(prompts.length, 5);
+  assert.equal(codex.sent.filter((text) => text.startsWith('用法')).length, 2);
+  assert.equal(agy.sent.filter((text) => text.startsWith('用法')).length, 1);
+  assert.match(agy.sent.at(-1)!, /Antigravity[\s\S]*\/codex[\s\S]*@Codex[\s\S]*\/status[\s\S]*\/projects[\s\S]*\/cwd[\s\S]*\/reset[\s\S]*\/stop/);
+});
+
+test('Non-editable channels send new error and shutdown notices even with an existing progress message ID', async (t) => {
+  const dir = configEnv(t, { WEIXIN_BOT_TOKEN: 'primary-token' });
+  const config = loadTestConfig();
+  const stateStore = new StateStore(path.join(dir, 'state.json'), dir);
+  const agy = recordingMessenger('agy', 'weixin', false);
+  const codex = recordingMessenger('codex', 'weixin');
+  let running = false;
+  const orchestrator = new Orchestrator({
+    config, stateStore, agyBot: agy.bot, codexBot: codex.bot,
+    agyRunner: { async run(input) {
+      if (input.prompt === 'task') throw new Error('runner failed');
+      return new Promise((_, reject) => {
+        input.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        running = true;
+      });
+    } },
+  });
+  const msg = normalizeWeixinMessage(wxInbound, 'agy')!;
+  await orchestrator.handleIncomingMessage(msg);
+  await eventually(() => agy.typing.length === 2);
+  assert.match(agy.sent[0], /正在思考/);
+  assert.match(agy.sent[1], /runner failed/);
+  await orchestrator.handleIncomingMessage({ ...msg, messageId: 'interrupt', text: 'interrupt me' });
+  await eventually(() => running);
+  await orchestrator.shutdown('shutdown notice');
+  await eventually(() => agy.typing.length === 4);
+  assert.match(agy.sent.at(-1)!, /shutdown notice/);
+  assert.equal(agy.sent.length, 4);
+  assert.deepEqual(agy.edits, []);
+  assert.deepEqual(agy.typing, [true, false, true, false]);
+});

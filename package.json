@@ -1,7 +1,7 @@
 {
   "name": "im-agy-codex-bridge",
-  "version": "1.1.4",
-  "description": "Standalone multi-channel Feishu/Lark & Telegram dual-bot bridge, Antigravity plugin, and Agent Skill connecting Antigravity (agy) and OpenAI Codex (acpx)",
+  "version": "1.2.0",
+  "description": "Standalone Feishu/Lark, Telegram, DingTalk, and personal WeChat bridge, Antigravity plugin, and Agent Skill connecting Antigravity (agy) and OpenAI Codex (acpx)",
   "type": "module",
   "license": "MIT",
   "author": "taobinxian",
@@ -17,6 +17,9 @@
     "feishu",
     "lark",
     "telegram",
+    "dingtalk",
+    "wechat",
+    "weixin",
     "antigravity",
     "codex",
     "acpx",
@@ -52,14 +55,23 @@
     "create-group": "node dist/scripts/create-group.js",
     "test": "tsc && node --test dist/test/*.test.js",
     "pack:plugin": "bash scripts/pack-release.sh",
-    "install:launchd": "bash scripts/install-launchd.sh"
+    "install:launchd": "bash scripts/install-launchd.sh",
+    "weixin-login": "node dist/scripts/weixin-login.js"
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "^1.66.0",
-    "dotenv": "^16.4.7"
+    "dotenv": "^16.4.7",
+    "dingtalk-stream": "^2.1.6-beta.1",
+    "qrcode": "^1.5.4"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
-    "typescript": "^5.7.2"
-  }
+    "typescript": "^5.7.2",
+    "@types/qrcode": "^1.5.5"
+  },
+  "suggestedPrompts": [
+    "Set up and verify the Antigravity and Codex bridge for Feishu/Lark, Telegram, DingTalk, or personal WeChat",
+    "Configure two DingTalk Stream bots and optional streaming AI Cards",
+    "Pair personal WeChat via QR code and route tasks to Antigravity or Codex"
+  ]
 }

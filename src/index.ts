@@ -1,10 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadConfig } from './config.js';
+import { DingTalkBotClient } from './dingtalk/bot-client.js';
 import { BotClient } from './feishu/bot-client.js';
 import { Orchestrator } from './orchestrator.js';
 import { StateStore } from './state.js';
 import { TelegramBotClient } from './telegram/bot-client.js';
+import { createWeixinAgentMessenger, WeixinBotClient } from './weixin/bot-client.js';
 
 function assertBinaryAvailable(binPath: string, envVarName: string): void {
   if (!path.isAbsolute(binPath) || !fs.existsSync(binPath)) {
@@ -24,15 +26,29 @@ async function main(): Promise<void> {
   }
 
   const stateStore = new StateStore(config.stateFile, config.defaultCwd);
-  const stopHandlers: Array<() => void> = [];
+  const stopHandlers: Array<() => void | Promise<void>> = [];
   const orchestrators: Orchestrator[] = [];
   const startupLogs: string[] = [];
+  let shuttingDown = false;
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`\nReceived ${signal}, shutting down active channel clients...`);
+    const forceTimer = setTimeout(() => process.exit(0), 7000);
+    forceTimer.unref();
+    await Promise.allSettled(orchestrators.map((orchestrator) => orchestrator.shutdown()));
+    await Promise.allSettled(stopHandlers.map(async (stop) => stop()));
+    process.exit(0);
+  };
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
 
   if (config.feishuEnabled) {
     const clientOpts = { blockedPathPatterns: config.blockedPathPatterns };
     const feishuAgy = new BotClient(config.agyBot, config.feishuDomain, clientOpts);
     const feishuCodex = new BotClient(config.codexBot, config.feishuDomain, clientOpts);
     const [agyInfo, codexInfo] = await Promise.all([feishuAgy.init(), feishuCodex.init()]);
+    if (shuttingDown) return;
 
     const feishuOrchestrator = new Orchestrator({
       config,
@@ -42,15 +58,14 @@ async function main(): Promise<void> {
     });
     orchestrators.push(feishuOrchestrator);
 
-    await Promise.all([
-      feishuAgy.start((msg) => feishuOrchestrator.handleIncomingMessage(msg)),
-      feishuCodex.start((msg) => feishuOrchestrator.handleIncomingMessage(msg)),
-    ]);
-
     stopHandlers.push(() => {
       feishuAgy.stop();
       feishuCodex.stop();
     });
+    await Promise.all([
+      feishuAgy.start((msg) => feishuOrchestrator.handleIncomingMessage(msg)),
+      feishuCodex.start((msg) => feishuOrchestrator.handleIncomingMessage(msg)),
+    ]);
     startupLogs.push(
       `[Feishu/Lark] WebSocket 已启动`,
       `- Antigravity Bot : ${feishuAgy.displayName} (open_id=${agyInfo.openId ?? 'unknown'})`,
@@ -58,6 +73,7 @@ async function main(): Promise<void> {
     );
   }
 
+  if (shuttingDown) return;
   if (config.telegramEnabled && config.telegram) {
     const tgOpts = {
       apiBaseUrl: config.telegram.apiBaseUrl,
@@ -67,6 +83,7 @@ async function main(): Promise<void> {
     const tgAgy = new TelegramBotClient(config.telegram.agyBot, tgOpts);
     const tgCodex = new TelegramBotClient(config.telegram.codexBot, tgOpts);
     const [tgAgyInfo, tgCodexInfo] = await Promise.all([tgAgy.init(), tgCodex.init()]);
+    if (shuttingDown) return;
 
     const tgOrchestrator = new Orchestrator({
       config,
@@ -77,21 +94,61 @@ async function main(): Promise<void> {
     });
     orchestrators.push(tgOrchestrator);
 
-    await Promise.all([
-      tgAgy.start((msg) => tgOrchestrator.handleIncomingMessage(msg)),
-      tgCodex.start((msg) => tgOrchestrator.handleIncomingMessage(msg)),
-    ]);
-
     stopHandlers.push(() => {
       tgAgy.stop();
       tgCodex.stop();
     });
+    await Promise.all([
+      tgAgy.start((msg) => tgOrchestrator.handleIncomingMessage(msg)),
+      tgCodex.start((msg) => tgOrchestrator.handleIncomingMessage(msg)),
+    ]);
     startupLogs.push(
       `[Telegram] Long Polling 已启动 (proxy=${config.telegram.proxyUrl ? 'configured' : 'direct'})`,
       `- Antigravity Bot : ${tgAgy.displayName} (@${tgAgyInfo.username ?? 'unknown'}, id=${tgAgyInfo.userId ?? 'unknown'})`,
       `- Codex Bot       : ${tgCodex.displayName} (@${tgCodexInfo.username ?? 'unknown'}, id=${tgCodexInfo.userId ?? 'unknown'})`,
     );
   }
+
+  if (shuttingDown) return;
+  if (config.dingtalkEnabled && config.dingtalk) {
+    const options = {
+      cardContentKey: config.dingtalk.cardContentKey,
+      blockedPathPatterns: config.blockedPathPatterns,
+      groupConversationIds: new Set<string>(),
+    };
+    const agyBot = new DingTalkBotClient(config.dingtalk.agyBot, options);
+    const codexBot = new DingTalkBotClient(config.dingtalk.codexBot, options);
+    await Promise.all([agyBot.init(), codexBot.init()]);
+    if (shuttingDown) return;
+    const orchestrator = new Orchestrator({ config, stateStore, agyBot, codexBot });
+    orchestrators.push(orchestrator);
+    stopHandlers.push(() => agyBot.stop(), () => codexBot.stop());
+    await Promise.all([
+      agyBot.start((msg) => orchestrator.handleIncomingMessage(msg)),
+      codexBot.start((msg) => orchestrator.handleIncomingMessage(msg)),
+    ]);
+    startupLogs.push(`[DingTalk] Stream 客户端已启动 (${agyBot.displayName}, ${codexBot.displayName})`);
+  }
+
+  if (shuttingDown) return;
+  if (config.weixinEnabled && config.weixin) {
+    const { agyBot: agyConfig, codexBot: codexConfig, singleBotMode, agyBotName, codexBotName } = config.weixin;
+    const options = { blockedPathPatterns: config.blockedPathPatterns };
+    const agyTransport = new WeixinBotClient(agyConfig, options);
+    const codexTransport = codexConfig ? new WeixinBotClient(codexConfig, options) : undefined;
+    const agyBot = singleBotMode ? createWeixinAgentMessenger(agyTransport, 'agy', agyBotName) : agyTransport;
+    const codexBot = codexTransport ?? createWeixinAgentMessenger(agyTransport, 'codex', codexBotName, '[Codex]');
+    const transports = codexTransport ? [agyTransport, codexTransport] : [agyTransport];
+    await Promise.all(transports.map((transport) => transport.init()));
+    if (shuttingDown) return;
+    const orchestrator = new Orchestrator({ config, stateStore, agyBot, codexBot, singleBotMode });
+    orchestrators.push(orchestrator);
+    stopHandlers.push(...transports.map((transport) => () => transport.stop()));
+    await Promise.all(transports.map((transport) => transport.start((msg) => orchestrator.handleIncomingMessage(msg))));
+    startupLogs.push(`[Weixin] Long Polling 已启动 (${singleBotMode ? 'single-bot' : 'dual-bot'})`);
+  }
+
+  if (shuttingDown) return;
 
   console.log('====================================================');
   console.log('Antigravity × Codex Multi-Channel Bridge 已启动');
@@ -102,27 +159,6 @@ async function main(): Promise<void> {
   console.log(`- Session Scope   : ${config.sessionScope}`);
   console.log(`- Max Bot Hops    : ${config.maxBotHops}`);
   console.log('====================================================');
-
-  let shuttingDown = false;
-  const shutdown = async (signal: string) => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    console.log(`\nReceived ${signal}, shutting down active channel clients...`);
-    for (const stop of stopHandlers) {
-      stop();
-    }
-    const forceTimer = setTimeout(() => process.exit(0), 5000);
-    forceTimer.unref();
-    await Promise.allSettled(orchestrators.map((o) => o.shutdown()));
-    process.exit(0);
-  };
-
-  process.on('SIGINT', () => {
-    void shutdown('SIGINT');
-  });
-  process.on('SIGTERM', () => {
-    void shutdown('SIGTERM');
-  });
 }
 
 main().catch((err) => {

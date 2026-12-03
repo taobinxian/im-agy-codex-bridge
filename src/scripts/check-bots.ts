@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadConfig } from '../config.js';
+import { DingTalkBotClient } from '../dingtalk/bot-client.js';
 import { BotClient } from '../feishu/bot-client.js';
 import { TelegramBotClient } from '../telegram/bot-client.js';
+import { WeixinBotClient } from '../weixin/bot-client.js';
 
 function formatBinStatus(binPath: string): string {
   return path.isAbsolute(binPath) && fs.existsSync(binPath)
@@ -54,7 +56,25 @@ async function main(): Promise<void> {
     );
   }
 
-  console.log('\n✅ Configured bots and local binaries look good.');
+  if (config.dingtalkEnabled && config.dingtalk) {
+    console.log('\nChecking DingTalk bot credentials...');
+    for (const bot of [config.dingtalk.agyBot, config.dingtalk.codexBot]) {
+      const info = await new DingTalkBotClient(bot).init();
+      console.log(`- ${info.displayName}: clientId=${info.clientId}`);
+    }
+  }
+
+  if (config.weixinEnabled && config.weixin) {
+    console.log(`\nChecking WeChat configuration (${config.weixin.singleBotMode ? 'single-bot' : 'dual-bot'})...`);
+    const bots = [config.weixin.agyBot, config.weixin.codexBot];
+    for (const bot of bots) {
+      if (!bot) continue;
+      const { accountId, baseUrl } = await new WeixinBotClient(bot).init();
+      console.log(`- ${bot.name}: accountId=${accountId ?? 'unknown'}, baseUrl=${baseUrl}`);
+    }
+  }
+
+  console.log('\n✅ Configured bot checks complete.');
 }
 
 main().catch((err) => {

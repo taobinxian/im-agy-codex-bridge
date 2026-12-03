@@ -1,8 +1,8 @@
 {
   "name": "im-agy-codex-bridge",
   "displayName": "IM Antigravity × Codex Bridge",
-  "version": "1.1.4",
-  "description": "Dual-bot Feishu/Lark and Telegram bridge connecting local Antigravity (agy) and OpenAI Codex (acpx) with live progress streaming, local file delivery, and controlled bot-to-bot relay.",
+  "version": "1.2.0",
+  "description": "Connect local Antigravity and OpenAI Codex to Feishu/Lark, Telegram, DingTalk Stream, and personal WeChat with progress updates, file delivery, and group relay.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "taobinxian",
@@ -11,8 +11,8 @@
   "homepage": "https://github.com/taobinxian/im-agy-codex-bridge",
   "repository": "https://github.com/taobinxian/im-agy-codex-bridge",
   "suggestedPrompts": [
-    "Set up and verify the Feishu or Telegram dual-bot bridge from this repository",
-    "Create the Feishu collaboration group and configure launchd background service",
-    "Check bridge logs and troubleshoot Feishu WebSocket, Telegram polling, or bot relay issues"
+    "Set up and verify the Antigravity and Codex bridge for Feishu/Lark, Telegram, DingTalk, or personal WeChat",
+    "Configure two DingTalk Stream bots and optional streaming AI Cards",
+    "Pair personal WeChat via QR code and route tasks to Antigravity or Codex"
   ]
 }

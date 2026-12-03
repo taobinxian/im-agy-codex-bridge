@@ -192,6 +192,8 @@ function createTestConfig(tmpDir: string, maxBotHops = 2): AppConfig {
   return {
     feishuEnabled: true,
     telegramEnabled: false,
+    dingtalkEnabled: false,
+    weixinEnabled: false,
     agyBot: {
       id: 'agy',
       name: 'Antigravity',

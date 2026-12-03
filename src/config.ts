@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import dotenv from 'dotenv';
+import { DEFAULT_WEIXIN_BASE_URL, DEFAULT_WEIXIN_CDN_BASE_URL } from './weixin/api.js';
 
 export type BotId = 'agy' | 'codex';
 export type FeishuDomain = 'feishu' | 'lark';
@@ -32,13 +33,63 @@ export interface TelegramConfig {
   apiBaseUrl: string;
 }
 
+export interface DingTalkBotAppConfig {
+  id: BotId;
+  name: string;
+  clientId: string;
+  clientSecret: string;
+  robotCode?: string;
+  cardTemplateId?: string;
+}
+
+export interface DingTalkConfig {
+  agyBot: DingTalkBotAppConfig;
+  codexBot: DingTalkBotAppConfig;
+  cardContentKey: string;
+  allowedChatIds: Set<string>;
+  allowedUserIds: Set<string>;
+}
+
+export interface WeixinBotConfig {
+  id: BotId;
+  name: string;
+  token: string;
+  baseUrl: string;
+  cdnBaseUrl: string;
+  accountId?: string;
+  userId?: string;
+  syncBufFile: string;
+  credentialFile?: string;
+}
+
+export interface WeixinConfig {
+  agyBot: WeixinBotConfig;
+  codexBot?: WeixinBotConfig;
+  singleBotMode: boolean;
+  agyBotName: string;
+  codexBotName: string;
+  allowedUserIds: Set<string>;
+}
+
+export interface WeixinCredentials {
+  botToken: string;
+  accountId?: string;
+  baseUrl?: string;
+  userId?: string;
+  updatedAt?: string;
+}
+
 export interface AppConfig {
   feishuEnabled: boolean;
   telegramEnabled: boolean;
+  dingtalkEnabled: boolean;
+  weixinEnabled: boolean;
   agyBot: BotAppConfig;
   codexBot: BotAppConfig;
   feishuDomain: FeishuDomain;
   telegram?: TelegramConfig;
+  dingtalk?: DingTalkConfig;
+  weixin?: WeixinConfig;
   defaultCwd: string;
   allowedChatIds: Set<string>;
   allowedUserUnionIds: Set<string>;
@@ -133,9 +184,113 @@ function parseBoolean(value: string | undefined, fallback: boolean): boolean {
   return fallback;
 }
 
+function loadDingTalkConfig(): DingTalkConfig | undefined {
+  const missing: string[] = [];
+  const readBot = (id: BotId, defaultName: string): DingTalkBotAppConfig => {
+    const prefix = `DINGTALK_${id.toUpperCase()}`;
+    const clientId = process.env[`${prefix}_CLIENT_ID`]?.trim() || '';
+    const clientSecret = process.env[`${prefix}_CLIENT_SECRET`]?.trim() || '';
+    if (!clientId) missing.push(`${prefix}_CLIENT_ID`);
+    if (!clientSecret) missing.push(`${prefix}_CLIENT_SECRET`);
+    return {
+      id,
+      name: process.env[`${prefix}_BOT_NAME`]?.trim() || defaultName,
+      clientId,
+      clientSecret,
+      robotCode: process.env[`${prefix}_ROBOT_CODE`]?.trim() || clientId,
+      cardTemplateId: process.env[`${prefix}_CARD_TEMPLATE_ID`]?.trim() || undefined,
+    };
+  };
+  const agyBot = readBot('agy', 'Antigravity');
+  const codexBot = readBot('codex', 'Codex');
+  if (missing.length === 4) return undefined;
+  if (missing.length) {
+    throw new Error(`Incomplete DingTalk configuration in .env: missing ${missing.join(', ')}.`);
+  }
+  if (agyBot.clientId === codexBot.clientId) {
+    throw new Error('DINGTALK_AGY_CLIENT_ID and DINGTALK_CODEX_CLIENT_ID must be distinct DingTalk apps.');
+  }
+  return {
+    agyBot,
+    codexBot,
+    cardContentKey: process.env.DINGTALK_CARD_CONTENT_KEY?.trim() || 'content',
+    allowedChatIds: parseCsvSet(process.env.DINGTALK_ALLOWED_CHAT_IDS),
+    allowedUserIds: parseCsvSet(process.env.DINGTALK_ALLOWED_USER_IDS),
+  };
+}
+
+export function resolveWeixinCredentialFile(id: BotId, override?: string): string {
+  const prefix = id === 'agy' ? 'WEIXIN' : 'WEIXIN_CODEX';
+  const fallback = id === 'agy' ? './data/weixin-bot.json' : './data/weixin-codex-bot.json';
+  return path.resolve(expandHomeDir((override ?? process.env[`${prefix}_CREDENTIAL_FILE`])?.trim() || fallback));
+}
+
+function readWeixinCredentials(file: string): Partial<WeixinCredentials> {
+  try {
+    const json: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (json && typeof json === 'object' && !Array.isArray(json)) {
+      const { botToken, accountId, baseUrl, userId } = json as Record<string, unknown>;
+      return {
+        botToken: typeof botToken === 'string' ? botToken.trim() : undefined,
+        accountId: typeof accountId === 'string' ? accountId : undefined,
+        baseUrl: typeof baseUrl === 'string' ? baseUrl.trim() : undefined,
+        userId: typeof userId === 'string' ? userId : undefined,
+      };
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return {};
+  }
+  throw new Error(`Cannot read WeChat credentials from ${file}. Run "npm run weixin-login" to pair again.`);
+}
+
+function loadWeixinConfig(): WeixinConfig | undefined {
+  const flag = process.env.WEIXIN_ENABLED;
+  if (!parseBoolean(flag, true)) return undefined;
+
+  const agyBotName = process.env.WEIXIN_AGY_BOT_NAME?.trim() || 'Antigravity';
+  const codexBotName = process.env.WEIXIN_CODEX_BOT_NAME?.trim() || 'Codex';
+  const readBot = (id: BotId, name: string): WeixinBotConfig | undefined => {
+    const prefix = id === 'agy' ? 'WEIXIN' : 'WEIXIN_CODEX';
+    const credentialFile = resolveWeixinCredentialFile(id);
+    const credentials = readWeixinCredentials(credentialFile);
+    const token = process.env[`${prefix}_BOT_TOKEN`]?.trim() || credentials.botToken;
+    if (!token) return undefined;
+    const syncBufFile = process.env[`${prefix}_SYNC_BUF_FILE`]?.trim() ||
+      (id === 'agy' ? './data/weixin-sync-buf.json' : './data/weixin-codex-sync-buf.json');
+    return {
+      id, name, token, credentialFile,
+      accountId: credentials.accountId,
+      userId: credentials.userId,
+      baseUrl: process.env.WEIXIN_BASE_URL?.trim() || credentials.baseUrl || DEFAULT_WEIXIN_BASE_URL,
+      cdnBaseUrl: process.env.WEIXIN_CDN_BASE_URL?.trim() || DEFAULT_WEIXIN_CDN_BASE_URL,
+      syncBufFile: path.resolve(expandHomeDir(syncBufFile)),
+    };
+  };
+
+  const agyBot = readBot('agy', agyBotName);
+  if (!agyBot) {
+    if (parseBoolean(flag, false)) {
+      throw new Error('WEIXIN_ENABLED is true but no WeChat bot token is configured. Run "npm run weixin-login".');
+    }
+    return undefined;
+  }
+  const codexBot = readBot('codex', codexBotName);
+  if (codexBot?.token === agyBot.token) {
+    throw new Error('Antigravity and Codex must use distinct WeChat bot tokens.');
+  }
+  if (codexBot?.syncBufFile === agyBot.syncBufFile) {
+    throw new Error('WEIXIN_SYNC_BUF_FILE and WEIXIN_CODEX_SYNC_BUF_FILE must be distinct.');
+  }
+  return {
+    agyBot, codexBot, agyBotName, codexBotName,
+    singleBotMode: !codexBot,
+    allowedUserIds: parseCsvSet(process.env.WEIXIN_ALLOWED_USER_IDS),
+  };
+}
+
 export interface LoadConfigOptions {
   requireBothApps?: boolean;
-  requireChannel?: 'feishu' | 'telegram' | 'any';
+  requireChannel?: 'feishu' | 'telegram' | 'dingtalk' | 'weixin' | 'any';
   envFile?: string;
 }
 
@@ -162,6 +317,8 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
   if (!tgCodexToken) tgMissing.push('TELEGRAM_CODEX_BOT_TOKEN');
   const telegramHasAny = Boolean(tgAgyToken || tgCodexToken);
   const telegramEnabled = tgMissing.length === 0;
+  const dingtalk = loadDingTalkConfig();
+  const weixin = loadWeixinConfig();
 
   if (options.requireBothApps !== false) {
     const reqChannel = options.requireChannel ?? 'any';
@@ -203,9 +360,15 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
           `Missing required Telegram credentials in .env: ${tgMissing.join(', ')}.`,
         );
       }
-      if (!feishuEnabled && !telegramEnabled) {
+      if (reqChannel === 'dingtalk' && !dingtalk) {
+        throw new Error('Missing required DingTalk credentials. Set both DINGTALK_AGY_CLIENT_ID/SECRET and DINGTALK_CODEX_CLIENT_ID/SECRET.');
+      }
+      if (reqChannel === 'weixin' && !weixin) {
+        throw new Error('WeChat is not configured or is disabled. Run "npm run weixin-login" and enable WeChat.');
+      }
+      if (!feishuEnabled && !telegramEnabled && !dingtalk && !weixin) {
         throw new Error(
-          'No messaging channel is configured in .env. Configure Feishu (AGY_FEISHU_APP_ID/SECRET + CODEX_FEISHU_APP_ID/SECRET) and/or Telegram (TELEGRAM_AGY_BOT_TOKEN + TELEGRAM_CODEX_BOT_TOKEN), or run "npm run setup".',
+          'No messaging channel is configured. Configure Feishu/Lark, Telegram, DingTalk, or WeChat with "npm run setup" or "npm run weixin-login".',
         );
       }
     }
@@ -256,10 +419,18 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
   const defaultCwd = path.resolve(rawDefaultCwd ? expandHomeDir(rawDefaultCwd) : os.homedir());
   const stateFileRaw = (process.env.STATE_FILE ?? './data/state.json').trim();
   const stateFile = path.resolve(expandHomeDir(stateFileRaw));
+  const weixinFiles = [
+    resolveWeixinCredentialFile('agy'), resolveWeixinCredentialFile('codex'),
+    weixin?.agyBot.syncBufFile, weixin?.codexBot?.syncBufFile,
+  ];
 
   return {
     feishuEnabled,
     telegramEnabled,
+    dingtalkEnabled: Boolean(dingtalk),
+    weixinEnabled: Boolean(weixin),
+    dingtalk,
+    weixin,
     agyBot: {
       id: 'agy',
       name: (process.env.AGY_BOT_NAME ?? 'Antigravity').trim() || 'Antigravity',
@@ -299,7 +470,12 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     taskTimeoutSec: parseNonNegativeInt(process.env.TASK_TIMEOUT_SEC, 0),
     idleTimeoutSec: parsePositiveInt(process.env.IDLE_TIMEOUT_SEC, 900),
     maxBotHops: parsePositiveInt(process.env.MAX_BOT_HOPS, 6),
-    blockedPathPatterns: [...parseCsvSet(process.env.BLOCKED_PATH_PATTERNS)],
+    blockedPathPatterns: [
+      ...parseCsvSet(process.env.BLOCKED_PATH_PATTERNS),
+      ...weixinFiles.filter((file): file is string => Boolean(file))
+        .filter((file) => !/(?:^|\/)weixin-(?:codex-)?(?:bot|sync-buf)\.json$/i.test(file))
+        .map((file) => `/^${file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$/i`),
+    ],
     stateFile,
   };
 }

@@ -47,6 +47,7 @@ export interface OrchestratorDeps {
   maxProgressPatches?: number;
   maxProgressCards?: number;
   finalNewMessageAfterSec?: number;
+  singleBotMode?: boolean;
 }
 
 interface ActiveTurnHandle {
@@ -68,6 +69,7 @@ const MAX_STREAM_PREVIEW_CHARS = 6000;
 export class Orchestrator {
   private readonly config: AppConfig;
   private readonly channel: ChannelKind;
+  private readonly singleBotMode: boolean;
   private readonly stateStore: StateStore;
   private readonly bots: Record<BotId, BotMessenger>;
   private readonly agyRunner: AgyRunnerLike;
@@ -89,6 +91,7 @@ export class Orchestrator {
   constructor(deps: OrchestratorDeps) {
     this.config = deps.config;
     this.channel = deps.agyBot.channel ?? deps.codexBot.channel ?? 'feishu';
+    this.singleBotMode = Boolean(deps.singleBotMode);
     this.stateStore = deps.stateStore;
     this.bots = {
       agy: deps.agyBot,
@@ -110,7 +113,8 @@ export class Orchestrator {
 
   getSessionKey(msg: Pick<IncomingMessage, 'channel' | 'chatId' | 'rootId' | 'threadId'>): string {
     const channel = msg.channel ?? this.channel;
-    const base = channel === 'telegram' ? `tg:${msg.chatId}` : msg.chatId;
+    const prefix = { feishu: '', telegram: 'tg:', dingtalk: 'dt:', weixin: 'wx:' }[channel];
+    const base = prefix + msg.chatId;
     if (this.config.sessionScope === 'thread') {
       const thread = msg.threadId || msg.rootId;
       if (thread) {
@@ -145,6 +149,19 @@ export class Orchestrator {
   }
 
   private isAllowed(msg: IncomingMessage): boolean {
+    if (this.channel === 'dingtalk') {
+      const dt = this.config.dingtalk;
+      if (!dt) return false;
+      const userId = msg.senderUserId ?? msg.senderUnionId ?? msg.senderOpenId ?? '';
+      return (dt.allowedChatIds.size === 0 || dt.allowedChatIds.has(msg.chatId)) &&
+        (dt.allowedUserIds.size === 0 || dt.allowedUserIds.has(userId));
+    }
+    if (this.channel === 'weixin') {
+      const wx = this.config.weixin;
+      if (!wx) return false;
+      const userId = msg.senderUserId ?? msg.senderOpenId ?? msg.chatId;
+      return wx.allowedUserIds.size === 0 || wx.allowedUserIds.has(userId);
+    }
     if (this.channel === 'telegram') {
       const tg = this.config.telegram;
       if (!tg) return false;
@@ -173,10 +190,12 @@ export class Orchestrator {
 
   private getPeerNames(botId: BotId): string[] {
     const bot = this.bots[botId];
-    const configuredName =
-      this.channel === 'telegram'
-        ? (botId === 'agy' ? this.config.telegram?.agyBot.name : this.config.telegram?.codexBot.name)
-        : (botId === 'agy' ? this.config.agyBot.name : this.config.codexBot.name);
+    const botKey = botId === 'agy' ? 'agyBot' : 'codexBot';
+    const configuredName = this.channel === 'weixin'
+      ? (botId === 'agy' ? this.config.weixin?.agyBotName : this.config.weixin?.codexBotName)
+      : this.channel === 'feishu'
+        ? this.config[botKey].name
+        : this.config[this.channel]?.[botKey].name;
     const aliases = botId === 'agy' ? ['Antigravity', 'agy'] : ['Codex', 'codex'];
     return [
       ...new Set(
@@ -191,7 +210,7 @@ export class Orchestrator {
     const items: AtReplacement[] = [];
     for (const botId of ['agy', 'codex'] as const) {
       const bot = this.bots[botId];
-      if (bot.openId || bot.username) {
+      if (bot.openId || bot.username || this.channel === 'dingtalk' || this.channel === 'weixin') {
         items.push({
           names: this.getPeerNames(botId),
           openId: bot.openId,
@@ -204,7 +223,7 @@ export class Orchestrator {
   }
 
   async handleIncomingMessage(msg: IncomingMessage): Promise<void> {
-    if (!this.isAllowed(msg)) {
+    if (this.shuttingDown || !this.isAllowed(msg)) {
       return;
     }
 
@@ -224,9 +243,35 @@ export class Orchestrator {
     }
 
     const sessionKey = this.getSessionKey(msg);
+    let targetBot = this.singleBotMode ? 'agy' : msg.botId;
+    let prompt = msg.text;
+    const text = msg.text.trim();
+    const agentCommand = this.singleBotMode ? /^\/(codex|agy)(?:\s+([\s\S]*))?$/i.exec(text) : null;
+    const codexMention = this.singleBotMode && !agentCommand
+      ? this.getPeerNames('codex').sort((a, b) => b.length - a.length).find((name) => {
+        const prefix = `@${name}`;
+        return text.slice(0, prefix.length).toLowerCase() === prefix.toLowerCase() &&
+          (/\s/.test(text[prefix.length] ?? '') || text.length === prefix.length);
+      })
+      : undefined;
+
+    if (agentCommand || codexMention) {
+      targetBot = agentCommand?.[1].toLowerCase() === 'agy' ? 'agy' : 'codex';
+      prompt = (agentCommand ? agentCommand[2] ?? '' : text.slice((codexMention ?? '').length + 1)).trim();
+      if (!prompt) {
+        if (this.markAndCheckDuplicate(`msg:${msg.messageId}:${targetBot}`)) return;
+        const usage = targetBot === 'codex'
+          ? '用法：`/codex <任务内容>`，直接将任务交给 Codex 执行。'
+          : '用法：`/agy <任务内容>`，将任务交给 Antigravity 执行。';
+        this.markSentMessageIds(await this.bots[targetBot].sendMarkdownCard(msg.chatId, usage, {
+          replyToMessageId: msg.messageId,
+        }));
+        return;
+      }
+    }
 
     // Handle slash commands once across both bots via shared message_id dedup.
-    const slash = parseSlashCommand(msg.text);
+    const slash = agentCommand || codexMention ? null : parseSlashCommand(msg.text);
     if (slash) {
       if (this.markAndCheckDuplicate(`slash:${msg.messageId}`)) {
         return;
@@ -235,7 +280,7 @@ export class Orchestrator {
       return;
     }
 
-    if (this.markAndCheckDuplicate(`msg:${msg.messageId}:${msg.botId}`)) {
+    if (this.markAndCheckDuplicate(`msg:${msg.messageId}:${targetBot}`)) {
       return;
     }
 
@@ -266,11 +311,11 @@ export class Orchestrator {
     }
 
     this.enqueueBotTurn({
-      targetBot: msg.botId,
+      targetBot,
       sessionKey,
       chatId: msg.chatId,
       chatType: msg.chatType,
-      prompt: msg.text,
+      prompt,
       senderName: activeSenderName,
       senderRole: 'user',
       replyToMessageId: msg.messageId,
@@ -289,9 +334,15 @@ export class Orchestrator {
     switch (command.kind) {
       case 'help': {
         const text = [
-          `**双机器人协作指令**`,
-          `- \`@${this.bots.agy.displayName} <任务>\`：让 Antigravity 规划与执行，需要编码时它会在群里 \`@${this.bots.codex.displayName}\` 接力派发`,
-          `- \`@${this.bots.codex.displayName} <任务>\`：直接让 Codex 在当前目录执行编程/分析任务`,
+          ...(this.singleBotMode ? [
+            '**单机器人协作指令**',
+            '- 直接发送任务或使用 `/agy <任务>`，由 Antigravity 处理',
+            '- 使用 `/codex <任务>` 或 `@Codex <任务>`，由 Codex 执行',
+          ] : [
+            `**双机器人协作指令**`,
+            `- \`@${this.bots.agy.displayName} <任务>\`：让 Antigravity 规划与执行，需要编码时它会在群里 \`@${this.bots.codex.displayName}\` 接力派发`,
+            `- \`@${this.bots.codex.displayName} <任务>\`：直接让 Codex 在当前目录执行编程/分析任务`,
+          ]),
           `- \`/status\`：查看当前群工作目录、会话 ID 与运行状态`,
           `- \`/projects\`：列出 ChatGPT.app / Codex 已注册项目目录`,
           `- \`/cwd <目录或编号>\`：切换当前群的工作目录`,
@@ -519,7 +570,10 @@ export class Orchestrator {
     replyToMessageId?: string;
     hopCount: number;
   }): Promise<void> {
+    if (this.shuttingDown) return;
     const bot = this.bots[params.targetBot];
+    const supportsCardEdit = bot.supportsCardEdit !== false;
+    const suppressInitialProgress = Boolean(bot.suppressInitialProgressMessage);
     const peerBotId: BotId = params.targetBot === 'agy' ? 'codex' : 'agy';
     const activeKey = `${params.targetBot}:${params.sessionKey}`;
     const controller = new AbortController();
@@ -529,33 +583,14 @@ export class Orchestrator {
     const cwdLabel = path.basename(session.cwd) || session.cwd;
     const startedAt = Date.now();
 
-    const reactionId = params.replyToMessageId
-      ? await bot.addReaction(params.replyToMessageId, 'OnIt')
-      : undefined;
-
+    let reactionId: string | undefined;
     let progressMsgId: string | undefined;
-    try {
-      const initIds = await bot.sendMarkdownCard(
-        params.chatId,
-        `⏳ 正在思考与准备执行...`,
-        {
-          replyToMessageId: params.replyToMessageId,
-          footer: `⏱️ 已耗时 0s · cwd: \`${cwdLabel}\` · 发送 \`/stop\` 可中断`,
-          template: 'wathet',
-        },
-      );
-      this.markSentMessageIds(initIds);
-      progressMsgId = initIds[0];
-    } catch (err) {
-      console.warn(`[Orchestrator] Failed to send initial progress card:`, err);
-    }
 
     const turnId = `${activeKey}:${startedAt}:${Math.random().toString(36).slice(2, 8)}`;
     const activeTurn: ActiveTurnHandle = {
       queueKey: activeKey,
       bot,
       chatId: params.chatId,
-      progressMsgId,
       startedAt,
       statusLine: '正在思考与分析任务...',
       controller,
@@ -569,8 +604,8 @@ export class Orchestrator {
     let lastPatchAt = startedAt;
     let patchPending = false;
     let progressPatchCount = 0;
-    let progressCardCount = progressMsgId ? 1 : 0;
-    let patchDisabled = false;
+    let progressCardCount = 0;
+    let patchDisabled = !supportsCardEdit;
     let rotating = false;
     let capNoticeSent = false;
     let inFlightPatch: Promise<void> = Promise.resolve();
@@ -693,13 +728,13 @@ export class Orchestrator {
       }
     };
 
-    const heartbeat = setInterval(() => {
+    const heartbeat = supportsCardEdit && setInterval(() => {
       if (finished) return;
       if (patchPending || Date.now() - lastPatchAt >= DEFAULT_HEARTBEAT_INTERVAL_MS) {
         flushProgressPatch();
       }
     }, Math.min(this.progressPatchIntervalMs, 1000));
-    heartbeat.unref();
+    if (heartbeat) heartbeat.unref();
 
     const onProgress = (update: RunnerProgress) => {
       if (finished) return;
@@ -726,7 +761,34 @@ export class Orchestrator {
       }
     };
 
+    const refreshTyping = () => {
+      void bot.sendTyping?.(params.chatId, true).catch(() => undefined);
+    };
+    let typingTimer: NodeJS.Timeout | undefined;
     try {
+      if (bot.sendTyping) {
+        refreshTyping();
+        typingTimer = setInterval(refreshTyping, 15_000);
+        typingTimer.unref();
+      }
+      if (params.replyToMessageId) reactionId = await bot.addReaction(params.replyToMessageId, 'OnIt');
+      if (this.shuttingDown) return;
+      if (!suppressInitialProgress) {
+        try {
+          const initIds = await bot.sendMarkdownCard(params.chatId, '⏳ 正在思考与准备执行...', {
+            replyToMessageId: params.replyToMessageId,
+            footer: `⏱️ 已耗时 0s · cwd: \`${cwdLabel}\` · 发送 \`/stop\` 可中断`,
+            template: 'wathet',
+          });
+          this.markSentMessageIds(initIds);
+          progressMsgId = initIds[0];
+          activeTurn.progressMsgId = progressMsgId;
+          progressCardCount = progressMsgId ? 1 : 0;
+        } catch (err) {
+          console.warn('[Orchestrator] Failed to send initial progress card:', err);
+        }
+      }
+      if (this.shuttingDown) return;
       let rawReply = '';
 
       if (params.targetBot === 'agy') {
@@ -764,8 +826,9 @@ export class Orchestrator {
       }
 
       finished = true;
-      clearInterval(heartbeat);
+      if (heartbeat) clearInterval(heartbeat);
       await inFlightPatch;
+      if (this.shuttingDown) return;
 
       const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
       const { files: fileDirectives, cleanedText: textWithoutFiles } = extractFileDirectives(rawReply);
@@ -790,7 +853,7 @@ export class Orchestrator {
         this.finalNewMessageAfterSec > 0 && elapsedSec >= this.finalNewMessageAfterSec,
       );
 
-      if (progressMsgId && chunks.length > 0 && !shouldSendFreshFinal) {
+      if (supportsCardEdit && progressMsgId && chunks.length > 0 && !shouldSendFreshFinal) {
         const patched = await bot.updateMarkdownCard(progressMsgId, chunks[0], {
           footer: chunks.length === 1 ? footer : undefined,
           template: 'blue',
@@ -819,7 +882,7 @@ export class Orchestrator {
           template: 'blue',
         });
         sentIds.push(...newIds);
-        if (progressMsgId) {
+        if (supportsCardEdit && progressMsgId) {
           void bot
             .updateMarkdownCard(progressMsgId, '✅ 执行完成，完整结果已发送至下方新消息。', {
               footer: `⏱️ 耗时 ${elapsedSec}s · cwd: \`${cwdLabel}\``,
@@ -888,7 +951,7 @@ export class Orchestrator {
       }
     } catch (err) {
       finished = true;
-      clearInterval(heartbeat);
+      if (heartbeat) clearInterval(heartbeat);
       await inFlightPatch;
 
       if (this.shuttingDown) {
@@ -900,7 +963,7 @@ export class Orchestrator {
       const errCardText = `❌ **${bot.displayName} 执行出错**：\n\n\`\`\`text\n${msgText}\n\`\`\``;
       const errFooter = `❌ 失败 · 耗时 ${elapsedSec}s`;
 
-      const patchedErr = progressMsgId
+      const patchedErr = supportsCardEdit && progressMsgId
         ? await bot.updateMarkdownCard(progressMsgId, errCardText, {
             footer: errFooter,
             template: 'red',
@@ -917,7 +980,11 @@ export class Orchestrator {
       }
     } finally {
       finished = true;
-      clearInterval(heartbeat);
+      if (heartbeat) clearInterval(heartbeat);
+      if (typingTimer) {
+        clearInterval(typingTimer);
+        void bot.sendTyping?.(params.chatId, false).catch(() => undefined);
+      }
       this.activeTurns.delete(turnId);
       const remaining = Math.max(0, (this.pendingCounts.get(activeKey) ?? 1) - 1);
       if (remaining === 0) {
@@ -947,7 +1014,7 @@ export class Orchestrator {
         const noticeText = `⚠️ ${reason}`;
         const noticeFooter = `⏹️ 已中断 · 已耗时 ${elapsedSec}s`;
         const task = (async () => {
-          const patched = turn.progressMsgId
+          const patched = turn.bot.supportsCardEdit !== false && turn.progressMsgId
             ? await turn.bot.updateMarkdownCard(turn.progressMsgId, noticeText, {
                 footer: noticeFooter,
                 template: 'orange',
