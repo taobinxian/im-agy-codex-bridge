@@ -48,6 +48,8 @@ export interface OrchestratorDeps {
   maxProgressCards?: number;
   finalNewMessageAfterSec?: number;
   singleBotMode?: boolean;
+  defaultBotId?: BotId;
+  disableRelay?: boolean;
 }
 
 interface ActiveTurnHandle {
@@ -70,6 +72,8 @@ export class Orchestrator {
   private readonly config: AppConfig;
   private readonly channel: ChannelKind;
   private readonly singleBotMode: boolean;
+  private readonly defaultBotId: BotId;
+  private readonly disableRelay: boolean;
   private readonly stateStore: StateStore;
   private readonly bots: Record<BotId, BotMessenger>;
   private readonly agyRunner: AgyRunnerLike;
@@ -92,6 +96,8 @@ export class Orchestrator {
     this.config = deps.config;
     this.channel = deps.agyBot.channel ?? deps.codexBot.channel ?? 'feishu';
     this.singleBotMode = Boolean(deps.singleBotMode);
+    this.defaultBotId = deps.defaultBotId ?? 'agy';
+    this.disableRelay = deps.disableRelay ?? false;
     this.stateStore = deps.stateStore;
     this.bots = {
       agy: deps.agyBot,
@@ -113,6 +119,7 @@ export class Orchestrator {
 
   getSessionKey(msg: Pick<IncomingMessage, 'channel' | 'chatId' | 'rootId' | 'threadId'>): string {
     const channel = msg.channel ?? this.channel;
+    if (channel === 'wecom') return `wc:${msg.chatId}`;
     const prefix = { feishu: '', telegram: 'tg:', dingtalk: 'dt:', weixin: 'wx:' }[channel];
     const base = prefix + msg.chatId;
     if (this.config.sessionScope === 'thread') {
@@ -162,6 +169,13 @@ export class Orchestrator {
       const userId = msg.senderUserId ?? msg.senderOpenId ?? msg.chatId;
       return wx.allowedUserIds.size === 0 || wx.allowedUserIds.has(userId);
     }
+    if (this.channel === 'wecom') {
+      const wc = this.config.wecom;
+      if (!wc) return false;
+      const userId = msg.senderUserId ?? msg.senderOpenId ?? '';
+      return (wc.allowedChatIds.size === 0 || wc.allowedChatIds.has(msg.chatId)) &&
+        (wc.allowedUserIds.size === 0 || wc.allowedUserIds.has(userId));
+    }
     if (this.channel === 'telegram') {
       const tg = this.config.telegram;
       if (!tg) return false;
@@ -191,8 +205,8 @@ export class Orchestrator {
   private getPeerNames(botId: BotId): string[] {
     const bot = this.bots[botId];
     const botKey = botId === 'agy' ? 'agyBot' : 'codexBot';
-    const configuredName = this.channel === 'weixin'
-      ? (botId === 'agy' ? this.config.weixin?.agyBotName : this.config.weixin?.codexBotName)
+    const configuredName = this.channel === 'weixin' || this.channel === 'wecom'
+      ? this.config[this.channel]?.[botId === 'agy' ? 'agyBotName' : 'codexBotName']
       : this.channel === 'feishu'
         ? this.config[botKey].name
         : this.config[this.channel]?.[botKey].name;
@@ -210,7 +224,7 @@ export class Orchestrator {
     const items: AtReplacement[] = [];
     for (const botId of ['agy', 'codex'] as const) {
       const bot = this.bots[botId];
-      if (bot.openId || bot.username || this.channel === 'dingtalk' || this.channel === 'weixin') {
+      if (bot.openId || bot.username || this.channel === 'dingtalk' || this.channel === 'weixin' || this.channel === 'wecom') {
         items.push({
           names: this.getPeerNames(botId),
           openId: bot.openId,
@@ -243,21 +257,24 @@ export class Orchestrator {
     }
 
     const sessionKey = this.getSessionKey(msg);
-    let targetBot = this.singleBotMode ? 'agy' : msg.botId;
+    let targetBot = this.singleBotMode ? this.defaultBotId : msg.botId;
     let prompt = msg.text;
     const text = msg.text.trim();
     const agentCommand = this.singleBotMode ? /^\/(codex|agy)(?:\s+([\s\S]*))?$/i.exec(text) : null;
-    const codexMention = this.singleBotMode && !agentCommand
-      ? this.getPeerNames('codex').sort((a, b) => b.length - a.length).find((name) => {
-        const prefix = `@${name}`;
-        return text.slice(0, prefix.length).toLowerCase() === prefix.toLowerCase() &&
-          (/\s/.test(text[prefix.length] ?? '') || text.length === prefix.length);
-      })
+    const agentMention = this.singleBotMode && !agentCommand
+      ? (['codex', 'agy'] as const)
+        .flatMap((id) => this.getPeerNames(id).map((name) => ({ id, name })))
+        .sort((a, b) => b.name.length - a.name.length)
+        .find(({ name }) => {
+          const prefix = `@${name}`;
+          return text.slice(0, prefix.length).toLowerCase() === prefix.toLowerCase() &&
+            (/\s/.test(text[prefix.length] ?? '') || text.length === prefix.length);
+        })
       : undefined;
 
-    if (agentCommand || codexMention) {
-      targetBot = agentCommand?.[1].toLowerCase() === 'agy' ? 'agy' : 'codex';
-      prompt = (agentCommand ? agentCommand[2] ?? '' : text.slice((codexMention ?? '').length + 1)).trim();
+    if (agentCommand || agentMention) {
+      targetBot = agentMention?.id ?? (agentCommand?.[1].toLowerCase() === 'agy' ? 'agy' : 'codex');
+      prompt = (agentMention ? text.slice(agentMention.name.length + 1) : agentCommand?.[2] ?? '').trim();
       if (!prompt) {
         if (this.markAndCheckDuplicate(`msg:${msg.messageId}:${targetBot}`)) return;
         const usage = targetBot === 'codex'
@@ -271,7 +288,7 @@ export class Orchestrator {
     }
 
     // Handle slash commands once across both bots via shared message_id dedup.
-    const slash = agentCommand || codexMention ? null : parseSlashCommand(msg.text);
+    const slash = agentCommand || agentMention ? null : parseSlashCommand(msg.text);
     if (slash) {
       if (this.markAndCheckDuplicate(`slash:${msg.messageId}`)) {
         return;
@@ -328,7 +345,10 @@ export class Orchestrator {
     sessionKey: string,
     command: NonNullable<ReturnType<typeof parseSlashCommand>>,
   ): Promise<void> {
-    const responder = this.bots.agy;
+    // A WeCom reply must use the physical connection that received the callback.
+    const responder = this.channel === 'wecom'
+      ? this.bots[this.singleBotMode ? this.defaultBotId : msg.botId]
+      : this.bots.agy;
     const session = this.stateStore.getSession(sessionKey);
 
     switch (command.kind) {
@@ -336,11 +356,14 @@ export class Orchestrator {
         const text = [
           ...(this.singleBotMode ? [
             '**单机器人协作指令**',
-            '- 直接发送任务或使用 `/agy <任务>`，由 Antigravity 处理',
-            '- 使用 `/codex <任务>` 或 `@Codex <任务>`，由 Codex 执行',
+            `- 直接发送任务，默认由 ${this.defaultBotId === 'agy' ? 'Antigravity' : 'Codex'} 处理`,
+            `- 使用 \`/agy <任务>\` 或 \`@${this.bots.agy.displayName} <任务>\`，由 Antigravity 执行`,
+            `- 使用 \`/codex <任务>\` 或 \`@${this.bots.codex.displayName} <任务>\`，由 Codex 执行`,
           ] : [
             `**双机器人协作指令**`,
-            `- \`@${this.bots.agy.displayName} <任务>\`：让 Antigravity 规划与执行，需要编码时它会在群里 \`@${this.bots.codex.displayName}\` 接力派发`,
+            this.disableRelay
+              ? `- \`@${this.bots.agy.displayName} <任务>\`：在群里直接调用 Antigravity`
+              : `- \`@${this.bots.agy.displayName} <任务>\`：让 Antigravity 规划与执行，需要编码时它会在群里 \`@${this.bots.codex.displayName}\` 接力派发`,
             `- \`@${this.bots.codex.displayName} <任务>\`：直接让 Codex 在当前目录执行编程/分析任务`,
           ]),
           `- \`/status\`：查看当前群工作目录、会话 ID 与运行状态`,
@@ -694,7 +717,7 @@ export class Orchestrator {
             .then(async () => {
               if (finished) return;
               await bot.updateMarkdownCard(targetId, body, {
-                footer: `⏱️ 已耗时 ${elapsedSec}s · 任务仍在后台执行，完成后将发新消息通知 · 发送 \`/stop\` 可中断`,
+                footer: `⏱️ 已耗时 ${elapsedSec}s · 任务仍在后台执行${this.channel === 'wecom' ? '' : '，完成后将发新消息通知'} · 发送 \`/stop\` 可中断`,
                 template: 'wathet',
               });
             })
@@ -799,6 +822,7 @@ export class Orchestrator {
           senderRole: params.senderRole === 'codex' ? 'codex' : 'user',
           channel: this.channel,
           chatType: params.chatType,
+          disableRelay: this.disableRelay,
           conversationId: session.agyConversationId,
           recentMessages: session.recentMessages,
           signal: controller.signal,
@@ -818,6 +842,7 @@ export class Orchestrator {
           senderRole: params.senderRole === 'agy' ? 'agy' : 'user',
           channel: this.channel,
           chatType: params.chatType,
+          disableRelay: this.disableRelay,
           recentMessages: session.recentMessages,
           signal: controller.signal,
           onProgress,
@@ -921,7 +946,7 @@ export class Orchestrator {
         timestamp: new Date().toISOString(),
       });
 
-      if (params.chatType === 'group' && peerMention.targets.includes(peerBotId)) {
+      if (!this.disableRelay && params.chatType === 'group' && peerMention.targets.includes(peerBotId)) {
         const nextHop = params.hopCount + 1;
         if (nextHop > this.config.maxBotHops) {
           const stopIds = await bot.sendMarkdownCard(

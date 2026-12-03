@@ -28,7 +28,7 @@ function tempDir(t: TestContext): string {
 }
 
 function configEnv(t: TestContext, overrides: Record<string, string> = {}) {
-  const names = Object.keys(process.env).filter((key) => /^(AGY_FEISHU_|CODEX_FEISHU_|TELEGRAM_|DINGTALK_|WEIXIN_)/.test(key));
+  const names = Object.keys(process.env).filter((key) => /^(AGY_FEISHU_|CODEX_FEISHU_|TELEGRAM_|DINGTALK_|WEIXIN_|WECOM_)/.test(key));
   const dir = tempDir(t);
   const vars: Record<string, string> = {
     WEIXIN_CREDENTIAL_FILE: path.join(dir, 'agy.json'),
@@ -128,7 +128,7 @@ test('loadConfig accepts standalone WeChat, requires an opt-in token, and honors
   process.env.WEIXIN_ENABLED = 'false';
   fs.writeFileSync(path.join(dir, 'agy.json'), 'invalid json');
   assert.throws(() => loadTestConfig('weixin'), /disabled/);
-  assert.throws(() => loadTestConfig(), /Feishu\/Lark, Telegram, DingTalk, or WeChat/);
+  assert.throws(() => loadTestConfig(), /Feishu\/Lark, Telegram, DingTalk, WeChat, or WeCom/);
   assert.equal(loadConfig({ envFile: '/nonexistent/.env', requireBothApps: false }).weixinEnabled, false);
 });
 

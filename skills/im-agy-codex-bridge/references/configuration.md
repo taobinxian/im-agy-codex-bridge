@@ -30,6 +30,13 @@
 | `WEIXIN_AGY_BOT_NAME` / `WEIXIN_CODEX_BOT_NAME` | `Antigravity` / `Codex` | Agent display names |
 | `WEIXIN_ALLOWED_USER_IDS` | Empty | Comma-separated iLink user IDs printed by login |
 | `WEIXIN_SYNC_BUF_FILE` / `WEIXIN_CODEX_SYNC_BUF_FILE` | `./data/weixin-sync-buf.json` / `./data/weixin-codex-sync-buf.json` | Separate polling cursors saved with mode `0600` |
+| `WECOM_AGY_BOT_ID` / `WECOM_AGY_BOT_SECRET` | Empty | Antigravity Smart Bot credentials. Either complete credential pair enables WeCom. |
+| `WECOM_CODEX_BOT_ID` / `WECOM_CODEX_BOT_SECRET` | Empty | Codex Smart Bot credentials. Configure both pairs with distinct BotIDs for dual-bot mode. |
+| `WECOM_AGY_BOT_NAME` / `WECOM_CODEX_BOT_NAME` | `Antigravity` / `Codex` | Display names and mention aliases |
+| `WECOM_ENABLE_RELAY` | `false` | Enables local automatic group handoff when both bots are configured |
+| `WECOM_WS_URL` | SDK default `wss://openws.work.weixin.qq.com` | Optional WebSocket URL override |
+| `WECOM_ALLOWED_CHAT_IDS` | Empty (all visible chats) | Comma-separated group `chatid` values or DM `userid` values |
+| `WECOM_ALLOWED_USER_IDS` | Empty (all visible users) | Comma-separated `from.userid` values. Both allowlists apply when configured. |
 | `DEFAULT_CWD` | `$HOME` | Initial working directory for new chats (supports `~/`) |
 | `ALLOWED_CHAT_IDS` | Empty (all joined) | Comma-separated `oc_xxx` chat allowlist |
 | `ALLOWED_USER_UNION_IDS` | Empty (all humans) | Comma-separated `on_xxx` user allowlist |
@@ -43,7 +50,7 @@
 | `CODEX_MODEL` | CLI default | Optional `--model` / `set model` passed to `acpx codex` |
 | `CODEX_REASONING_EFFORT` | CLI default | Optional `set reasoning_effort` passed to `acpx codex` |
 | `CODEX_PERMISSIONS` | `approve-all` | `approve-all` \| `approve-reads` |
-| `SESSION_SCOPE` | `chat` | `chat` (shared per chat) \| `thread` (per thread/root) |
+| `SESSION_SCOPE` | `chat` | `chat` (shared per chat) \| `thread` (per thread/root). WeCom scopes sessions per chat as `wc:<chatId>`. |
 | `TASK_TIMEOUT_SEC` | `0` | Hard total wall-clock cap in seconds (`0` = disabled) |
 | `IDLE_TIMEOUT_SEC` | `900` | Kill child process after N seconds with no output |
 | `MAX_BOT_HOPS` | `6` | Maximum bot-to-bot `@mention` relays per user trigger |
@@ -53,8 +60,8 @@
 ## File Delivery Guardrails
 
 When a runner emits `[SEND_FILE:/abs/path]` or `[SEND_IMAGE:/abs/path]` outside Markdown code spans:
-- The per-file limit is 20 MB for DingTalk and 30 MB for other channels. Empty files are rejected.
+- The per-file limit is 20 MB for DingTalk and WeCom and 30 MB for other channels. Empty files are rejected.
 - Images (`<= 10 MB`, `.png`/`.jpg`/`.jpeg`/`.webp`/`.gif`/`.bmp`/`.ico`/`.tiff`/`.heic`) upload via Feishu `im.v1.image.create` or Telegram `sendPhoto`; other files upload via Feishu `im.v1.file.create` or Telegram `sendDocument`.
-- DingTalk uploads with the media API. WeChat sends images, videos, and files through the encrypted iLink CDN.
+- DingTalk uploads with the media API. WeChat sends images, videos, and files through the encrypted iLink CDN. WeCom uploads images, MP4 videos, and files using Smart Bot media upload.
 - Built-in path blocks cover `.env`, `.env.*`, `*clientsecret*`, `.ssh/`, `.gnupg/`, `.aws/`, `.npmrc`, `.pypirc`, SSH key names, `.hermes/.env`, `.openclaw/openclaw.json`, and `.openclaw/openclaw-weixin/`. WeChat credential files and polling cursors are blocked from upload.
 - Add organization-specific vault folders to `BLOCKED_PATH_PATTERNS` (e.g., `BLOCKED_PATH_PATTERNS=vault/secrets,/private-keys\/.*\.pem$/i`).

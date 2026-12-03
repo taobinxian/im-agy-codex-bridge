@@ -1,8 +1,8 @@
 {
   "name": "im-agy-codex-bridge",
   "displayName": "IM Antigravity × Codex Bridge",
-  "version": "1.2.0",
-  "description": "Connect local Antigravity and OpenAI Codex to Feishu/Lark, Telegram, DingTalk Stream, and personal WeChat with progress updates, file delivery, and group relay.",
+  "version": "1.3.0",
+  "description": "Connect local Antigravity and OpenAI Codex to Feishu/Lark, Telegram, DingTalk Stream, personal WeChat, and WeCom Smart Bot Long Connection (企业微信智能机器人长连接) with progress updates, file delivery, and group relay.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "taobinxian",
@@ -11,8 +11,9 @@
   "homepage": "https://github.com/taobinxian/im-agy-codex-bridge",
   "repository": "https://github.com/taobinxian/im-agy-codex-bridge",
   "suggestedPrompts": [
-    "Set up and verify the Antigravity and Codex bridge for Feishu/Lark, Telegram, DingTalk, or personal WeChat",
+    "Set up and verify the Antigravity and Codex bridge for Feishu/Lark, Telegram, DingTalk, personal WeChat, or WeCom",
     "Configure two DingTalk Stream bots and optional streaming AI Cards",
-    "Pair personal WeChat via QR code and route tasks to Antigravity or Codex"
+    "Pair personal WeChat via QR code and route tasks to Antigravity or Codex",
+    "Configure one or two WeCom Smart Bots in Long Connection mode (企业微信智能机器人长连接)"
   ]
 }

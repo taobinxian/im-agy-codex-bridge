@@ -6,6 +6,7 @@ import { BotClient } from './feishu/bot-client.js';
 import { Orchestrator } from './orchestrator.js';
 import { StateStore } from './state.js';
 import { TelegramBotClient } from './telegram/bot-client.js';
+import { createWeComAgentMessenger, WeComBotClient } from './wecom/bot-client.js';
 import { createWeixinAgentMessenger, WeixinBotClient } from './weixin/bot-client.js';
 
 function assertBinaryAvailable(binPath: string, envVarName: string): void {
@@ -149,7 +150,42 @@ async function main(): Promise<void> {
   }
 
   if (shuttingDown) return;
+  if (config.wecomEnabled && config.wecom) {
+    const { agyBot: agyConfig, codexBot: codexConfig, agyBotName, codexBotName,
+      singleBotMode, defaultBotId, enableRelay, wsUrl } = config.wecom;
+    const options = { wsUrl, blockedPathPatterns: config.blockedPathPatterns };
+    const defaultConfig = agyConfig ?? codexConfig;
+    if (!defaultConfig) throw new Error('WeCom has no configured bot.');
+    const transport = new WeComBotClient(defaultConfig, options);
+    const codexTransport = !singleBotMode && codexConfig ? new WeComBotClient(codexConfig, options) : undefined;
+    const agyBot = singleBotMode ? createWeComAgentMessenger(
+      transport, 'agy', agyBotName, defaultBotId === 'agy' ? undefined : '[Antigravity]',
+    ) : transport;
+    const codexBot = codexTransport ?? createWeComAgentMessenger(
+      transport, 'codex', codexBotName, defaultBotId === 'codex' ? undefined : '[Codex]',
+    );
+    const transports = codexTransport ? [transport, codexTransport] : [transport];
+    const orchestrator = new Orchestrator({
+      config, stateStore, agyBot, codexBot, singleBotMode, defaultBotId,
+      disableRelay: singleBotMode || !enableRelay,
+      progressPatchIntervalMs: 1500,
+      maxProgressPatches: 120,
+      maxProgressCards: 1, // A callback can only start one native stream.
+      finalNewMessageAfterSec: 0,
+    });
+    orchestrators.push(orchestrator);
+    stopHandlers.push(...transports.map((client) => () => client.stop()));
+    try {
+      await Promise.all(transports.map((client) => client.start((msg) => orchestrator.handleIncomingMessage(msg))));
+    } catch (err) {
+      for (const client of transports) client.stop();
+      if (shuttingDown) return;
+      throw err;
+    }
+    startupLogs.push(`[WeCom] 智能机器人长连接已启动 (${singleBotMode ? 'single-bot' : 'dual-bot'})`);
+  }
 
+  if (shuttingDown) return;
   console.log('====================================================');
   console.log('Antigravity × Codex Multi-Channel Bridge 已启动');
   for (const line of startupLogs) {

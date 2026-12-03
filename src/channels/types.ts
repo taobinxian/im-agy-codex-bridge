@@ -1,7 +1,7 @@
 import type { BotId } from '../config.js';
 import type { AtReplacement } from '../mentions.js';
 
-export type ChannelKind = 'feishu' | 'telegram' | 'dingtalk' | 'weixin';
+export type ChannelKind = 'feishu' | 'telegram' | 'dingtalk' | 'weixin' | 'wecom';
 
 export interface IncomingMention {
   key: string;

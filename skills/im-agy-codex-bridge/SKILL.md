@@ -1,11 +1,11 @@
 ---
 name: im-agy-codex-bridge
-description: Setup, configure, verify, run as a background service, and troubleshoot the Feishu/Lark, Telegram, DingTalk Stream, and personal WeChat bridge connecting local Antigravity (agy) and OpenAI Codex (acpx). Use when the user asks to connect Antigravity and Codex to Feishu/Lark, Telegram, DingTalk, or WeChat, pair a WeChat bot by QR code, verify bot credentials, create a Feishu collaboration group, install or restart the launchd/systemd bridge daemon, configure TELEGRAM_PROXY_URL, file-delivery blocklists or timeouts, or debug WebSocket/polling, @mention relay, or permission errors.
+description: Setup, configure, verify, run as a background service, and troubleshoot the Feishu/Lark, Telegram, DingTalk Stream, personal WeChat, and WeCom bridge connecting local Antigravity (agy) and OpenAI Codex (acpx). Use when the user asks to connect Antigravity and Codex to these channels, configure a WeCom Smart Bot Long Connection (企业微信智能机器人长连接), pair a WeChat bot by QR code, verify bot credentials, create a Feishu collaboration group, install or restart the launchd/systemd bridge daemon, configure TELEGRAM_PROXY_URL, file-delivery blocklists or timeouts, or debug WebSocket/polling, @mention relay, or permission errors.
 ---
 
 # IM Antigravity × Codex Bridge
 
-Run a local dual-bot bridge service that connects **Antigravity (`agy`)** and **Codex (`acpx codex`)** into **Feishu/Lark** (WebSocket), **Telegram** (long polling), **DingTalk** (Stream), and **personal WeChat** (iLink) with live progress streaming, `[SEND_FILE]` / `[SEND_IMAGE]` uploads, and bounded bot-to-bot `@` relay.
+Run a local bridge service that connects **Antigravity (`agy`)** and **Codex (`acpx codex`)** into **Feishu/Lark** (WebSocket), **Telegram** (long polling), **DingTalk** (Stream), **personal WeChat** (iLink), and **WeCom** (Smart Bot Long Connection) with live progress, `[SEND_FILE]` / `[SEND_IMAGE]` uploads, and bounded bot-to-bot `@` relay where enabled.
 
 ## 1. Locate or Install the Bridge
 
@@ -56,6 +56,8 @@ Choose any combination of channels in the setup wizard. For Feishu, start the We
    Copy the printed `chat_id` into `ALLOWED_CHAT_IDS` in `.env`, and lock `ALLOWED_USER_UNION_IDS` to authorized `on_xxx` union IDs (inspect inbound logs after sending a test message if unknown).
 
 Enable DingTalk by configuring two distinct Stream robots. Pair personal WeChat with `npm run weixin-login`. In a single-bot WeChat DM, send a regular message to Antigravity or use `/codex <task>` or `@Codex <task>` to reach Codex. Use `npm run weixin-login -- --bot codex` to pair a second account.
+
+For WeCom, configure one or two Smart Bots in API Mode with Long Connection. With one bot, use `/agy <task>` and `/codex <task>` in the same chat. With two bots, @mention the desired bot in an internal group. Set `WECOM_ENABLE_RELAY=true` to enable dual-bot group relay. [WeCom setup guide](references/wecom-setup.md)
 
 ## 4. Background Daemon Management
 
@@ -108,4 +110,5 @@ Adapt `scripts/im-agy-codex-bridge.service.example` to `~/.config/systemd/user/i
   - Telegram `@BotFather` setup, privacy mode, and `TELEGRAM_PROXY_URL`: [references/telegram-setup.md](references/telegram-setup.md)
   - DingTalk Stream robots, permissions, and AI Cards: [references/dingtalk-setup.md](references/dingtalk-setup.md)
   - Personal WeChat QR login and single- or dual-bot routing: [references/weixin-setup.md](references/weixin-setup.md)
+  - WeCom Smart Bot Long Connection, credential verification, and internal groups [references/wecom-setup.md](references/wecom-setup.md)
   - Full `.env` schema and daemon details: [references/configuration.md](references/configuration.md)

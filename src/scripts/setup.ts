@@ -9,6 +9,7 @@ import { loadConfig, resolveWeixinCredentialFile, type FeishuDomain } from '../c
 import { DingTalkBotClient } from '../dingtalk/bot-client.js';
 import { BotClient } from '../feishu/bot-client.js';
 import { TelegramBotClient } from '../telegram/bot-client.js';
+import { WeComBotClient } from '../wecom/bot-client.js';
 import { DEFAULT_WEIXIN_BASE_URL } from '../weixin/api.js';
 import { WeixinBotClient } from '../weixin/bot-client.js';
 import { runWeixinLogin } from './weixin-login.js';
@@ -106,8 +107,8 @@ function printHelp(): void {
       '  npm run setup',
       '  node dist/scripts/setup.js [--help]',
       '',
-      'Configures and checks Feishu/Lark, Telegram, DingTalk, and personal WeChat,',
-      'and optionally starting the bridge, creating a group, or installing launchd.',
+      'Configures and checks Feishu/Lark, Telegram, DingTalk, personal WeChat, and WeCom Smart Bot.',
+      'The wizard can also start the bridge, create a Feishu group, or install launchd.',
     ].join('\n'),
   );
 }
@@ -184,8 +185,11 @@ async function runSetupWizard(): Promise<void> {
     );
     const hasDingTalkExisting = Boolean(existing.get('DINGTALK_AGY_CLIENT_ID') && existing.get('DINGTALK_CODEX_CLIENT_ID'));
     const hasWeixinExisting = existing.get('WEIXIN_ENABLED') === 'true' || Boolean(existing.get('WEIXIN_BOT_TOKEN'));
+    const hasWeComAgy = Boolean(existing.get('WECOM_AGY_BOT_ID'));
+    const hasWeComCodex = Boolean(existing.get('WECOM_CODEX_BOT_ID'));
     const defaultChannelChoice = [
       hasFeishuExisting && '1', hasTgExisting && '2', hasDingTalkExisting && '3', hasWeixinExisting && '4',
+      (hasWeComAgy || hasWeComCodex) && '5',
     ].filter(Boolean).join(',') || '1';
 
     console.log('Select messaging channels to configure:');
@@ -193,12 +197,14 @@ async function runSetupWizard(): Promise<void> {
     console.log('  [2] Telegram');
     console.log('  [3] DingTalk Stream');
     console.log('  [4] Personal WeChat (iLink)');
+    console.log('  [5] WeCom Smart Bot (Long Connection)');
     const choices = (await ask('Channel numbers (comma-separated)', defaultChannelChoice)).split(',').map((value) => value.trim());
-    if (choices.some((choice) => !['1', '2', '3', '4'].includes(choice))) throw new Error('Select channel numbers 1 through 4.');
+    if (choices.some((choice) => !['1', '2', '3', '4', '5'].includes(choice))) throw new Error('Select channel numbers 1 through 5.');
     const enableFeishu = choices.includes('1');
     const enableTelegram = choices.includes('2');
     const enableDingTalk = choices.includes('3');
     const enableWeixin = choices.includes('4');
+    const enableWeCom = choices.includes('5');
 
     if (enableFeishu) {
       console.log('\n--- Feishu / Lark Configuration ---');
@@ -369,6 +375,41 @@ async function runSetupWizard(): Promise<void> {
       );
     }
 
+    if (enableWeCom) {
+      console.log('\n--- WeCom Smart Bot Long Connection Configuration ---');
+      const mode = (await ask(
+        'WeCom bots to configure (agy | codex | both)',
+        hasWeComCodex ? (hasWeComAgy ? 'both' : 'codex') : 'agy',
+      )).toLowerCase();
+      if (!['agy', 'codex', 'both'].includes(mode)) throw new Error('Choose agy, codex, or both for WeCom.');
+      for (const [id, name] of [['agy', 'Antigravity'], ['codex', 'Codex']]) {
+        const prefix = `WECOM_${id.toUpperCase()}_BOT`;
+        if (mode !== id && mode !== 'both') {
+          updates[`${prefix}_ID`] = '';
+          updates[`${prefix}_SECRET`] = '';
+          continue;
+        }
+        const botId = await ask(`${name} WeCom BotID`, existing.get(`${prefix}_ID`) || '', { required: true });
+        if (id === 'codex' && botId === updates.WECOM_AGY_BOT_ID) {
+          throw new Error('WeCom requires distinct BotIDs when both bots are configured.');
+        }
+        updates[`${prefix}_ID`] = botId;
+        updates[`${prefix}_SECRET`] = await ask(
+          `${name} WeCom Secret`, existing.get(`${prefix}_SECRET`) || '', { required: true, maskDefault: true },
+        );
+        updates[`${prefix}_NAME`] = await ask(`${name} WeCom Display Name`, existing.get(`${prefix}_NAME`) || name);
+      }
+      updates.WECOM_ALLOWED_USER_IDS = await ask(
+        'Allowed WeCom user IDs (comma-separated, optional)', existing.get('WECOM_ALLOWED_USER_IDS') || '',
+      );
+      updates.WECOM_ALLOWED_CHAT_IDS = await ask(
+        'Allowed WeCom chat IDs or DM user IDs (comma-separated, optional)', existing.get('WECOM_ALLOWED_CHAT_IDS') || '',
+      );
+      updates.WECOM_ENABLE_RELAY = mode === 'both'
+        ? await ask('Enable WeCom group relay? (true | false)', existing.get('WECOM_ENABLE_RELAY') || 'false')
+        : 'false';
+    }
+
     const defaultCwd = await ask(
       '\nDefault Working Directory (DEFAULT_CWD)',
       existing.get('DEFAULT_CWD') || os.homedir(),
@@ -475,7 +516,7 @@ async function runSetupWizard(): Promise<void> {
       }
     }
 
-    if (enableDingTalk || enableWeixin) {
+    if (enableDingTalk || enableWeixin || enableWeCom) {
       const config = loadConfig({ envFile: envPath });
       if (enableDingTalk && config.dingtalk) {
         console.log('\nVerifying DingTalk bot credentials...');
@@ -487,6 +528,16 @@ async function runSetupWizard(): Promise<void> {
         console.log(`\nChecking WeChat configuration (${config.weixin.singleBotMode ? 'single-bot' : 'dual-bot'})...`);
         await new WeixinBotClient(config.weixin.agyBot).init();
         if (config.weixin.codexBot) await new WeixinBotClient(config.weixin.codexBot).init();
+      }
+      if (enableWeCom) {
+        if (!config.wecom) throw new Error('No WeCom credentials were loaded.');
+        const { agyBot, codexBot, singleBotMode, wsUrl } = config.wecom;
+        console.log(`\nVerifying WeCom Smart Bots (${singleBotMode ? 'single-bot' : 'dual-bot'})...`);
+        for (const bot of [agyBot, codexBot]) {
+          if (!bot) continue;
+          const { displayName, botId } = await new WeComBotClient(bot, { wsUrl }).init();
+          console.log(`- ${displayName}: botId=${botId}`);
+        }
       }
     }
 

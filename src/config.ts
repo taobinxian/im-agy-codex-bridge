@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import dotenv from 'dotenv';
+import type { ChannelKind } from './channels/types.js';
 import { DEFAULT_WEIXIN_BASE_URL, DEFAULT_WEIXIN_CDN_BASE_URL } from './weixin/api.js';
 
 export type BotId = 'agy' | 'codex';
@@ -79,17 +80,39 @@ export interface WeixinCredentials {
   updatedAt?: string;
 }
 
+export interface WeComBotAppConfig {
+  id: BotId;
+  name: string;
+  botId: string;
+  secret: string;
+}
+
+export interface WeComConfig {
+  agyBot?: WeComBotAppConfig;
+  codexBot?: WeComBotAppConfig;
+  singleBotMode: boolean;
+  defaultBotId: BotId;
+  agyBotName: string;
+  codexBotName: string;
+  enableRelay: boolean;
+  wsUrl?: string;
+  allowedChatIds: Set<string>;
+  allowedUserIds: Set<string>;
+}
+
 export interface AppConfig {
   feishuEnabled: boolean;
   telegramEnabled: boolean;
   dingtalkEnabled: boolean;
   weixinEnabled: boolean;
+  wecomEnabled: boolean;
   agyBot: BotAppConfig;
   codexBot: BotAppConfig;
   feishuDomain: FeishuDomain;
   telegram?: TelegramConfig;
   dingtalk?: DingTalkConfig;
   weixin?: WeixinConfig;
+  wecom?: WeComConfig;
   defaultCwd: string;
   allowedChatIds: Set<string>;
   allowedUserUnionIds: Set<string>;
@@ -288,9 +311,39 @@ function loadWeixinConfig(): WeixinConfig | undefined {
   };
 }
 
+function loadWeComConfig(): WeComConfig | undefined {
+  const agyBotName = process.env.WECOM_AGY_BOT_NAME?.trim() || 'Antigravity';
+  const codexBotName = process.env.WECOM_CODEX_BOT_NAME?.trim() || 'Codex';
+  const readBot = (id: BotId, name: string): WeComBotAppConfig | undefined => {
+    const prefix = `WECOM_${id.toUpperCase()}_BOT`;
+    const botId = process.env[`${prefix}_ID`]?.trim();
+    const secret = process.env[`${prefix}_SECRET`]?.trim();
+    if (!botId && !secret) return undefined;
+    if (!botId || !secret) {
+      throw new Error(`Incomplete WeCom configuration in .env: missing ${prefix}_${botId ? 'SECRET' : 'ID'}.`);
+    }
+    return { id, name, botId, secret };
+  };
+  const agyBot = readBot('agy', agyBotName);
+  const codexBot = readBot('codex', codexBotName);
+  if (!agyBot && !codexBot) return undefined;
+  if (agyBot && codexBot && agyBot.botId === codexBot.botId) {
+    throw new Error('Duplicate WeCom botId: WECOM_AGY_BOT_ID and WECOM_CODEX_BOT_ID must be distinct.');
+  }
+  return {
+    agyBot, codexBot, agyBotName, codexBotName,
+    singleBotMode: !agyBot || !codexBot,
+    defaultBotId: agyBot ? 'agy' : 'codex',
+    enableRelay: parseBoolean(process.env.WECOM_ENABLE_RELAY, false),
+    wsUrl: process.env.WECOM_WS_URL?.trim() || undefined,
+    allowedChatIds: parseCsvSet(process.env.WECOM_ALLOWED_CHAT_IDS),
+    allowedUserIds: parseCsvSet(process.env.WECOM_ALLOWED_USER_IDS),
+  };
+}
+
 export interface LoadConfigOptions {
   requireBothApps?: boolean;
-  requireChannel?: 'feishu' | 'telegram' | 'dingtalk' | 'weixin' | 'any';
+  requireChannel?: ChannelKind | 'any';
   envFile?: string;
 }
 
@@ -319,6 +372,7 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
   const telegramEnabled = tgMissing.length === 0;
   const dingtalk = loadDingTalkConfig();
   const weixin = loadWeixinConfig();
+  const wecom = loadWeComConfig();
 
   if (options.requireBothApps !== false) {
     const reqChannel = options.requireChannel ?? 'any';
@@ -366,9 +420,12 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
       if (reqChannel === 'weixin' && !weixin) {
         throw new Error('WeChat is not configured or is disabled. Run "npm run weixin-login" and enable WeChat.');
       }
-      if (!feishuEnabled && !telegramEnabled && !dingtalk && !weixin) {
+      if (reqChannel === 'wecom' && !wecom) {
+        throw new Error('Missing required WeCom credentials. Set WECOM_AGY_BOT_ID/SECRET or WECOM_CODEX_BOT_ID/SECRET in .env.');
+      }
+      if (!feishuEnabled && !telegramEnabled && !dingtalk && !weixin && !wecom) {
         throw new Error(
-          'No messaging channel is configured. Configure Feishu/Lark, Telegram, DingTalk, or WeChat with "npm run setup" or "npm run weixin-login".',
+          'No messaging channel is configured. Configure Feishu/Lark, Telegram, DingTalk, WeChat, or WeCom with "npm run setup" or "npm run weixin-login".',
         );
       }
     }
@@ -429,8 +486,10 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     telegramEnabled,
     dingtalkEnabled: Boolean(dingtalk),
     weixinEnabled: Boolean(weixin),
+    wecomEnabled: Boolean(wecom),
     dingtalk,
     weixin,
+    wecom,
     agyBot: {
       id: 'agy',
       name: (process.env.AGY_BOT_NAME ?? 'Antigravity').trim() || 'Antigravity',

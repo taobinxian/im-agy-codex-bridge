@@ -4,6 +4,7 @@ import { loadConfig } from '../config.js';
 import { DingTalkBotClient } from '../dingtalk/bot-client.js';
 import { BotClient } from '../feishu/bot-client.js';
 import { TelegramBotClient } from '../telegram/bot-client.js';
+import { WeComBotClient } from '../wecom/bot-client.js';
 import { WeixinBotClient } from '../weixin/bot-client.js';
 
 function formatBinStatus(binPath: string): string {
@@ -71,6 +72,16 @@ async function main(): Promise<void> {
       if (!bot) continue;
       const { accountId, baseUrl } = await new WeixinBotClient(bot).init();
       console.log(`- ${bot.name}: accountId=${accountId ?? 'unknown'}, baseUrl=${baseUrl}`);
+    }
+  }
+
+  if (config.wecomEnabled && config.wecom) {
+    const { agyBot, codexBot, singleBotMode, wsUrl } = config.wecom;
+    console.log(`\nChecking WeCom Smart Bot authentication (${singleBotMode ? 'single-bot' : 'dual-bot'})...`);
+    for (const bot of [agyBot, codexBot]) {
+      if (!bot) continue;
+      const { displayName, botId } = await new WeComBotClient(bot, { wsUrl }).init();
+      console.log(`- ${displayName}: botId=${botId}`);
     }
   }
 

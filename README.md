@@ -1,13 +1,13 @@
 # IM Antigravity × Codex Bridge
 
-[中文文档](./README.zh-CN.md) | [Feishu Setup Guide](./skills/im-agy-codex-bridge/references/feishu-setup.md) | [Telegram Setup Guide](./skills/im-agy-codex-bridge/references/telegram-setup.md) | [DingTalk Setup](./skills/im-agy-codex-bridge/references/dingtalk-setup.md) | [WeChat Setup](./skills/im-agy-codex-bridge/references/weixin-setup.md) | [Configuration Reference](./skills/im-agy-codex-bridge/references/configuration.md)
+[中文文档](./README.zh-CN.md) | [Feishu Setup Guide](./skills/im-agy-codex-bridge/references/feishu-setup.md) | [Telegram Setup Guide](./skills/im-agy-codex-bridge/references/telegram-setup.md) | [DingTalk Setup](./skills/im-agy-codex-bridge/references/dingtalk-setup.md) | [WeChat Setup](./skills/im-agy-codex-bridge/references/weixin-setup.md) | [WeCom Setup](./skills/im-agy-codex-bridge/references/wecom-setup.md) | [Configuration Reference](./skills/im-agy-codex-bridge/references/configuration.md)
 
-Connect local **Antigravity (`agy` CLI)** and **OpenAI Codex (`acpx codex`)** to **Feishu/Lark, Telegram, DingTalk, and personal WeChat**. Run any combination of channels in one process, or install the bridge as an Antigravity plugin with its Agent Skill.
+Connect local **Antigravity (`agy` CLI)** and **OpenAI Codex (`acpx codex`)** to **Feishu/Lark, Telegram, DingTalk, personal WeChat, and WeCom**. Run any combination of channels in one process, or install the bridge as an Antigravity plugin with its Agent Skill.
 
 ## Architecture
 
 ```text
-Feishu / Lark (WebSocket) · Telegram (Long Polling) · DingTalk (Stream) · WeChat (iLink)
+Feishu / Lark (WebSocket) · Telegram (Long Polling) · DingTalk (Stream) · WeChat (iLink) · WeCom (Smart Bot Long Connection)
                                   │
                                   ▼
      Antigravity Bot ──▶ Orchestrator (dedup, queue, live progress) ──▶ agy --output-format stream-json
@@ -16,12 +16,12 @@ Feishu / Lark (WebSocket) · Telegram (Long Polling) · DingTalk (Stream) · WeC
      Codex Bot ────────▶ Orchestrator (dedup, queue, live progress) ──▶ acpx --format json codex
 ```
 
-The bridge dispatches group handoffs locally, deduplicates by message ID, and caps relay turns with `MAX_BOT_HOPS`. Feishu and Telegram render native mentions, while DingTalk displays the peer name as text.
+The bridge dispatches group handoffs locally, deduplicates by message ID, and caps relay turns with `MAX_BOT_HOPS`. Feishu and Telegram render native mentions. DingTalk and WeCom display the peer name as text. WeCom group relay requires two bots and `WECOM_ENABLE_RELAY=true`.
 
 ## Key Capabilities
 
 - **Dual-Bot Group Collaboration & Relay**: `@Antigravity <task>` plans and delegates coding subtasks by outputting `@Codex <subtask>` in the group; Codex reports back `@Antigravity` for review. Direct messages (`p2p` / `private`) disable cross-bot relay automatically.
-- **Live Progress Streaming**: Throttled live updates in Feishu Card 2.0 (`patch`) and Telegram HTML (`editMessageText`). DingTalk supports optional streaming AI Cards. Personal WeChat shows native typing during a task and sends the final result when it is ready.
+- **Live Progress Streaming**: Throttled live updates in Feishu Card 2.0 (`patch`), Telegram HTML (`editMessageText`), and WeCom native streaming replies. DingTalk supports optional streaming AI Cards. Personal WeChat shows native typing during a task and sends the final result when it is ready.
 - **Safe Local File & Image Delivery**: Supports `[SEND_FILE:/abs/path]` and `[SEND_IMAGE:/abs/path]` outside code blocks (uploading to the active chat), with built-in secret-path blocking (`.env`, `.ssh`, `.gnupg`, `.aws`, `clientSecret`, etc.) and configurable `BLOCKED_PATH_PATTERNS`.
 - **Activity-Aware Watchdog**: Keeps long-running tasks alive (`TASK_TIMEOUT_SEC=0` by default) and aborts only after `IDLE_TIMEOUT_SEC` (default `900s`) of silence on stdout/stderr.
 - **In-Chat Slash Controls**: `/help`, `/status`, `/projects` (reads `~/.codex/state_5.sqlite`), `/cwd <index-or-path>`, `/reset`, and `/stop` (supports Telegram `/cmd@bot_username`).
@@ -74,6 +74,7 @@ npm run setup
    - **Telegram**: Follow [Telegram Setup Guide](./skills/im-agy-codex-bridge/references/telegram-setup.md) to create two `@BotFather` bots, disable Privacy Mode (`/setprivacy -> Disable`), and optionally configure `TELEGRAM_PROXY_URL`.
    - **DingTalk** has two Stream robots with optional streaming AI Cards.
    - **Personal WeChat** pairs by QR code with `npm run weixin-login` or through the setup wizard.
+   - **WeCom** uses the BotID and Secret of one or two Smart Bots in API Mode with Long Connection. [WeCom setup guide](./skills/im-agy-codex-bridge/references/wecom-setup.md)
 2. Run the setup wizard to select one or more channels, save `.env` at mode `0600`, and check credentials.
    ```bash
    npm run setup
@@ -83,6 +84,7 @@ npm run setup
    - For **Telegram**, add both bots to a group (or DM either bot) and start chatting immediately.
    - For **DingTalk**, add both Stream robots to the group and send `@Antigravity /status`.
    - For **WeChat** in single-bot mode, send a normal DM to work with Antigravity or use `/codex <task>` or `@Codex <task>` for Codex. Pair a second bot with `npm run weixin-login -- --bot codex` for two separate DMs.
+   - For **WeCom**, DM a bot or add it to an internal group and send `@<bot name> /help`. With one bot, use `/agy <task>` or `/codex <task>` to select an agent.
 4. Set the allowlists for each enabled channel in `.env`. [Configuration reference](./skills/im-agy-codex-bridge/references/configuration.md)
 
 ## Background Daemon
