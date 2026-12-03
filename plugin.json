@@ -11,9 +11,8 @@
   "homepage": "https://github.com/taobinxian/im-agy-codex-bridge",
   "repository": "https://github.com/taobinxian/im-agy-codex-bridge",
   "suggestedPrompts": [
-    "Set up and verify the Antigravity and Codex bridge for Feishu/Lark, Telegram, DingTalk, personal WeChat, or WeCom",
-    "Configure two DingTalk Stream bots and optional streaming AI Cards",
-    "Pair personal WeChat via QR code and route tasks to Antigravity or Codex",
-    "Configure one or two WeCom Smart Bots in Long Connection mode (企业微信智能机器人长连接)"
+    "Set up and verify the Antigravity and Codex bridge",
+    "Configure DingTalk Stream bots with optional AI Cards",
+    "Pair personal WeChat by QR code or connect WeCom Smart Bots in Long Connection mode"
   ]
 }
