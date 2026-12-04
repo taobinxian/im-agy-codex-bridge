@@ -19,10 +19,19 @@ export interface SpawnOptions {
   onStderrLine?: (line: string) => void;
 }
 
+export type ProgressStepStatus = 'pending' | 'in_progress' | 'done' | 'skipped' | 'failed';
+
+export interface ProgressStep {
+  title: string;
+  status: ProgressStepStatus;
+}
+
 export interface RunnerProgress {
   toolEvent?: string;
   partialText?: string;
   statusLine?: string;
+  focus?: string;
+  steps?: ProgressStep[];
 }
 
 function killProcessTree(pid: number | undefined, sig: NodeJS.Signals): void {

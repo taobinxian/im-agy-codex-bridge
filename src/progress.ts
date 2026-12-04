@@ -1,3 +1,5 @@
+import type { ProgressStep } from './runners/process-utils.js';
+
 export function formatElapsedDuration(elapsedSec: number): string {
   const sec = Math.max(0, Math.round(elapsedSec));
   if (sec < 60) return `${sec}秒`;
@@ -38,26 +40,50 @@ export function describeFriendlyAction(rawToolEvent: string): string {
   return '正在处理任务细节';
 }
 
+export function formatStepChecklist(steps: ProgressStep[]): string {
+  const icons = { done: '✅', in_progress: '🔄', pending: '⬜', skipped: '⏭️', failed: '⚠️' };
+  return steps.map((step) => `- ${icons[step.status]} ${step.title}`).join('\n');
+}
+
 export function renderFriendlyProgressBody(opts: {
   statusLine?: string;
+  focus?: string;
+  steps?: ProgressStep[];
   toolEvents: string[];
   partialText: string;
   elapsedSec: number;
   livePreviewLimit: number;
 }): string {
   const cleanPartial = opts.partialText.trim();
+  const activeStep = opts.steps?.find((step) => step.status === 'in_progress')?.title.trim();
+  const hasUnfinishedSteps = opts.steps?.some((step) => step.status === 'in_progress' || step.status === 'pending');
+  const focusHeadline = opts.focus?.trim() || activeStep;
+  const parts: string[] = [];
   if (cleanPartial) {
     const preview = cleanPartial.length > opts.livePreviewLimit
       ? `...(前文已省略)...\n${cleanPartial.slice(-opts.livePreviewLimit)}`
       : cleanPartial;
-    return `> ✍️ 正在整理最终回复...\n\n${preview} ▌`;
-  }
-
-  const phases = [...new Set(opts.toolEvents.slice().reverse().map(describeFriendlyAction))].slice(0, 3).reverse();
-  const action = phases.at(-1) ?? (opts.statusLine || '正在思考和梳理思路...');
-  const parts = [`⏳ ${action.endsWith('...') || action.endsWith('）') ? action : `${action}...`}`];
-  if (phases.length >= 2) {
-    parts.push(`**当前进展**\n${phases.map((phase) => `- ${phase}`).join('\n')}`);
+    if (!opts.steps?.length || !hasUnfinishedSteps) {
+      return `> ✍️ 正在整理最终回复...\n\n${preview} ▌`;
+    }
+    parts.push(
+      `⏳ 当前正在：**${focusHeadline || '推进任务中'}**`,
+      `**任务进度**\n${formatStepChecklist(opts.steps)}`,
+      `> ${preview} ▌`,
+    );
+  } else {
+    const phases = [...new Set(opts.toolEvents.slice().reverse().map(describeFriendlyAction))].slice(0, 3).reverse();
+    if (focusHeadline) {
+      parts.push(`⏳ 当前正在：**${focusHeadline}**`);
+    } else {
+      const action = phases.at(-1) ?? (opts.statusLine || '正在思考和梳理思路...');
+      parts.push(`⏳ ${action.endsWith('...') || action.endsWith('）') ? action : `${action}...`}`);
+    }
+    if (opts.steps?.length) {
+      parts.push(`**任务进度**\n${formatStepChecklist(opts.steps)}`);
+    } else if (phases.length >= 2) {
+      parts.push(`**当前进展**\n${phases.map((phase) => `- ${phase}`).join('\n')}`);
+    }
   }
   if (opts.elapsedSec >= 90) {
     parts.push('> 任务较复杂，正在后台持续处理中，做好后会直接发消息通知你，可以先忙别的。');

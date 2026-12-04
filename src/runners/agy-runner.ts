@@ -2,7 +2,7 @@ import path from 'node:path';
 import type { ChannelKind } from '../channels/types.js';
 import type { AppConfig } from '../config.js';
 import type { RecentMessage } from '../state.js';
-import { runChildProcess, type RunnerProgress } from './process-utils.js';
+import { runChildProcess, type ProgressStep, type ProgressStepStatus, type RunnerProgress } from './process-utils.js';
 
 export interface AgyRunInput {
   cwd: string;
@@ -91,10 +91,23 @@ export class AgyStreamAccumulator {
       }
       if (step.step_type === 'tool') {
         if (step.state === 'ACTIVE') {
+          const params = step.tool_info?.parameters;
           const name = step.tool_name || step.tool_info?.name || 'tool';
+          if (name === 'update_steps') {
+            const steps = parseProgressSteps(params);
+            if (steps) onProgress?.({ steps });
+            return;
+          }
+          if (name === 'update_focus') {
+            const focus = parseStringParam(params?.focus);
+            if (focus) onProgress?.({ focus });
+            return;
+          }
+          const chineseSummary = parseChineseToolSummary(params);
           onProgress?.({
             statusLine: '正在处理任务...',
-            toolEvent: summarizeToolCall(name, step.tool_info?.parameters),
+            toolEvent: summarizeToolCall(name, params),
+            ...(chineseSummary ? { focus: chineseSummary } : {}),
           });
         } else if (step.state === 'DONE') {
           onProgress?.({ statusLine: '已完成当前步骤，继续推进中...' });
@@ -153,6 +166,49 @@ export class AgyStreamAccumulator {
       this.finalError = parsed.error || parsed.message;
     }
   }
+}
+
+function parseStringParam(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      return (JSON.parse(trimmed) as string).trim() || undefined;
+    } catch {
+      // Keep the original text when it is not valid JSON.
+    }
+  }
+  return trimmed || undefined;
+}
+
+const progressStepStatuses = new Set<ProgressStepStatus>(['pending', 'in_progress', 'done', 'skipped', 'failed']);
+
+function parseProgressSteps(params?: Record<string, unknown>): ProgressStep[] | undefined {
+  let rawSteps = params?.steps;
+  if (typeof rawSteps === 'string') {
+    try {
+      rawSteps = JSON.parse(rawSteps);
+    } catch {
+      return undefined;
+    }
+  }
+  if (!Array.isArray(rawSteps)) return undefined;
+
+  const steps: ProgressStep[] = [];
+  for (const item of rawSteps) {
+    if (typeof item !== 'object' || item === null) continue;
+    const title = parseStringParam(item.title) ?? String(item.title ?? '').trim();
+    const status: ProgressStepStatus = item.status ?? 'pending';
+    if (!title || !progressStepStatuses.has(status)) continue;
+    steps.push({ title, status });
+    if (steps.length === 12) break;
+  }
+  return steps.length > 0 ? steps : undefined;
+}
+
+function parseChineseToolSummary(params?: Record<string, unknown>): string | undefined {
+  const summary = parseStringParam(params?.toolSummary)?.replace(/\s+/g, ' ');
+  return summary && summary.length <= 60 && /[\u4e00-\u9fff]/.test(summary) ? summary : undefined;
 }
 
 function summarizeToolCall(toolName: string, params?: Record<string, unknown>): string {
@@ -240,6 +296,7 @@ export function buildAgyPrompt(input: AgyRunInput, config: AppConfig): string {
     ...(orgCorpId ? [`当前钉钉组织 corpId: ${orgCorpId}`] : []),
     ``,
     ...displayRules,
+    '执行多步骤或耗时任务时，请调用 `update_steps`（列出 3～6 个通俗中文步骤）和 `update_focus`（说明此刻具体在做什么），面向普通用户用大白话表达，避免出现英文工具名、文件名或技术术语。',
     ``,
     ...collaborationSection,
     ``,

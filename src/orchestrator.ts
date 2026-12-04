@@ -22,7 +22,7 @@ import {
 import { describeFriendlyAction, formatElapsedDuration, renderFriendlyProgressBody } from './progress.js';
 import { AgyRunner, type AgyRunInput, type AgyRunResult } from './runners/agy-runner.js';
 import { buildCodexSessionName, CodexRunner, type CodexRunInput, type CodexRunResult } from './runners/codex-runner.js';
-import type { RunnerProgress } from './runners/process-utils.js';
+import type { ProgressStep, RunnerProgress } from './runners/process-utils.js';
 import { listCodexProjectRoots, StateStore } from './state.js';
 
 export type { BotMessenger, MarkdownCardOptions, SendLocalFileResult, SendMarkdownCardOptions };
@@ -62,6 +62,8 @@ interface ActiveTurnHandle {
   startedAt: number;
   statusLine: string;
   lastToolEvent?: string;
+  focusText?: string;
+  activeStep?: string;
   controller: AbortController;
 }
 
@@ -553,10 +555,11 @@ export class Orchestrator {
         if (turn.statusLine) {
           parts.push(turn.statusLine);
         }
-        if (turn.lastToolEvent) {
-          parts.push(this.progressStyle === 'friendly'
-            ? describeFriendlyAction(turn.lastToolEvent)
-            : `最近工具 \`${turn.lastToolEvent}\``);
+        if (this.progressStyle === 'friendly') {
+          const action = turn.focusText || turn.activeStep || (turn.lastToolEvent ? describeFriendlyAction(turn.lastToolEvent) : undefined);
+          if (action) parts.push(action);
+        } else if (turn.lastToolEvent) {
+          parts.push(`最近工具 \`${turn.lastToolEvent}\``);
         }
         return parts.join(' · ');
       }
@@ -625,6 +628,9 @@ export class Orchestrator {
 
     const toolEvents: string[] = [];
     let statusLine = '';
+    let focusText = '';
+    let progressSteps: ProgressStep[] | undefined;
+    let stepsSignature = '';
     let partialText = '';
     let finished = false;
     let lastPatchAt = startedAt;
@@ -642,7 +648,9 @@ export class Orchestrator {
     const renderLiveBody = (elapsedSec: number): string => {
       const cleanPartial = extractAtUserDirectives(partialText, true).cleanedText;
       if (this.progressStyle === 'friendly') {
-        return renderFriendlyProgressBody({ statusLine, toolEvents, partialText: cleanPartial, elapsedSec, livePreviewLimit });
+        return renderFriendlyProgressBody({
+          statusLine, focus: focusText, steps: progressSteps, toolEvents, partialText: cleanPartial, elapsedSec, livePreviewLimit,
+        });
       }
 
       const parts: string[] = [];
@@ -774,6 +782,21 @@ export class Orchestrator {
         statusLine = update.statusLine;
         activeTurn.statusLine = update.statusLine;
         changed = true;
+      }
+      const focus = typeof update.focus === 'string' ? update.focus.trim() : '';
+      if (focus && focus !== focusText) {
+        focusText = focus;
+        activeTurn.focusText = focusText;
+        changed = true;
+      }
+      if (Array.isArray(update.steps) && update.steps.length > 0) {
+        const nextSignature = JSON.stringify(update.steps);
+        if (nextSignature !== stepsSignature) {
+          progressSteps = update.steps;
+          stepsSignature = nextSignature;
+          activeTurn.activeStep = update.steps.find((step) => step.status === 'in_progress')?.title;
+          changed = true;
+        }
       }
       if (update.toolEvent) {
         if (toolEvents[toolEvents.length - 1] !== update.toolEvent) {

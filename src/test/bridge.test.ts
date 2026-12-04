@@ -29,8 +29,8 @@ import {
 } from '../mentions.js';
 import { Orchestrator, type AgyRunnerLike, type BotMessenger, type CodexRunnerLike } from '../orchestrator.js';
 import { describeFriendlyAction, formatElapsedDuration, renderFriendlyProgressBody } from '../progress.js';
-import { AgyStreamAccumulator } from '../runners/agy-runner.js';
-import { runChildProcess } from '../runners/process-utils.js';
+import { AgyStreamAccumulator, buildAgyPrompt } from '../runners/agy-runner.js';
+import { runChildProcess, type RunnerProgress } from '../runners/process-utils.js';
 import { StateStore } from '../state.js';
 import { normalizeTelegramUpdate } from '../telegram/bot-client.js';
 import { markdownToTelegramHtml } from '../telegram/format.js';
@@ -81,6 +81,34 @@ test('renderFriendlyProgressBody keeps the three most recent distinct phases and
   assert.equal(renderFriendlyProgressBody({ ...opts, partialText: '  这是最终回复内容  ' }),
     '> ✍️ 正在整理最终回复...\n\n...(前文已省略)...\n终回复内容 ▌');
   assert.equal(renderFriendlyProgressBody({ ...opts, partialText: '  短回复  ' }), '> ✍️ 正在整理最终回复...\n\n短回复 ▌');
+});
+
+test('renderFriendlyProgressBody keeps concrete steps visible until the streamed reply is final', () => {
+  const steps = [
+    { title: '收集订单', status: 'done' as const },
+    { title: '核对订单金额', status: 'in_progress' as const },
+    { title: '汇总差异', status: 'pending' as const },
+    { title: '核对已取消订单', status: 'skipped' as const },
+    { title: '下载历史账单', status: 'failed' as const },
+  ];
+  const opts = {
+    focus: ' 正在核对上周的订单金额 ', steps, toolEvents: ['view_file', 'edit_file'],
+    partialText: '  ', elapsedSec: 89, livePreviewLimit: 5,
+  };
+  const checklist = '**任务进度**\n- ✅ 收集订单\n- 🔄 核对订单金额\n- ⬜ 汇总差异\n- ⏭️ 核对已取消订单\n- ⚠️ 下载历史账单';
+  const body = `⏳ 当前正在：**正在核对上周的订单金额**\n\n${checklist}`;
+  const reassurance = '> 任务较复杂，正在后台持续处理中，做好后会直接发消息通知你，可以先忙别的。';
+  const activeStepOpts = { ...opts, focus: '  ' };
+  assert.equal(renderFriendlyProgressBody(opts), body);
+  assert.equal(renderFriendlyProgressBody(activeStepOpts), `⏳ 当前正在：**核对订单金额**\n\n${checklist}`);
+  assert.equal(renderFriendlyProgressBody({ ...opts, elapsedSec: 90 }), `${body}\n\n${reassurance}`);
+  assert.equal(renderFriendlyProgressBody({ ...opts, elapsedSec: 90, partialText: ' 已发现两处金额差异 ' }),
+    `${body}\n\n> ...(前文已省略)...\n处金额差异 ▌\n\n${reassurance}`);
+  const finished = steps.map((s) => s.status === 'in_progress' || s.status === 'pending'
+    ? { ...s, status: 'done' as const }
+    : s);
+  const finishedOpts = { ...opts, steps: finished, elapsedSec: 90, partialText: ' 两处差异 ' };
+  assert.equal(renderFriendlyProgressBody(finishedOpts), '> ✍️ 正在整理最终回复...\n\n两处差异 ▌');
 });
 
 test('extractAtUserDirectives removes only prose directives and keeps the first non-empty name for each staff ID', () => {
@@ -304,6 +332,18 @@ function createTestConfig(tmpDir: string, maxBotHops = 2): AppConfig {
     stateFile: path.join(tmpDir, 'state.json'),
   };
 }
+
+test('buildAgyPrompt asks for concrete progress in plain Chinese on every channel', () => {
+  const config = createTestConfig(os.tmpdir());
+  const channels: ChannelKind[] = ['feishu', 'telegram', 'dingtalk', 'weixin', 'wecom'];
+  const instruction = '执行多步骤或耗时任务时，请调用 `update_steps`（列出 3～6 个通俗中文步骤）和 `update_focus`（说明此刻具体在做什么），面向普通用户用大白话表达，避免出现英文工具名、文件名或技术术语。';
+  for (const channel of channels) {
+    const prompt = buildAgyPrompt({
+      cwd: os.tmpdir(), prompt: '核对订单', senderName: '用户', senderRole: 'user', channel, recentMessages: [],
+    }, config);
+    assert.ok(prompt.includes(instruction), channel);
+  }
+});
 
 class MockBotMessenger implements BotMessenger {
   readonly sent: Array<{ chatId: string; text: string; replyTo?: string; id: string; footer?: string }> = [];
@@ -1114,6 +1154,45 @@ test('AgyStreamAccumulator separates multi-turn agent responses by step_index an
   assert.ok(updates.some((u) => u.statusLine === '正在整理回复...'));
 });
 
+test('AgyStreamAccumulator emits structured progress and only uses short Chinese tool summaries as focus', () => {
+  const acc = new AgyStreamAccumulator();
+  const updates: RunnerProgress[] = [];
+  const activeTool = (name: string, parameters: Record<string, unknown>) => acc.handleEvent({
+    event: 'step_update', step_update: { step_type: 'tool', state: 'ACTIVE', tool_info: { name, parameters } },
+  }, (update) => updates.push(update));
+
+  activeTool('update_steps', { steps: [
+    { title: '  " 收集订单 "  ', status: 'done' },
+    { title: ' 核对金额 ' },
+    { title: 123, status: 'pending' },
+    { title: '无效状态', status: 'unknown' },
+    { title: '  ' }, null, '不是步骤',
+  ] });
+  const nextSteps = [
+    { title: '核对金额', status: 'in_progress' },
+    { title: '汇总差异', status: 'pending' },
+    ...Array.from({ length: 12 }, (_, i) => ({ title: `复核订单 ${i + 1}`, status: 'pending' })),
+  ];
+  activeTool('update_steps', { steps: JSON.stringify(nextSteps) });
+  activeTool('update_steps', { steps: 'malformed JSON' });
+  activeTool('update_focus', { focus: '  " 正在核对上周的订单金额 "  ' });
+  activeTool('update_focus', { focus: ' " " ' });
+  activeTool('update_focus', { focus: 123 });
+  activeTool('view_file', { Path: '/tmp/orders.csv', toolSummary: JSON.stringify('核对\n 订单金额') });
+  activeTool('view_file', { Path: '/tmp/orders.csv', toolSummary: 'Review order amounts' });
+  activeTool('view_file', { Path: '/tmp/orders.csv', toolSummary: '核'.repeat(61) });
+
+  const fileProgress = { statusLine: '正在处理任务...', toolEvent: 'view_file (orders.csv)' };
+  assert.deepEqual(updates, [
+    { steps: [{ title: '收集订单', status: 'done' }, { title: '核对金额', status: 'pending' }, { title: '123', status: 'pending' }] },
+    { steps: nextSteps.slice(0, 12) },
+    { focus: '正在核对上周的订单金额' },
+    { ...fileProgress, focus: '核对 订单金额' },
+    fileProgress,
+    fileProgress,
+  ]);
+});
+
 test('isTransientFeishuNetworkError classifies transient TLS/socket/5xx errors vs permanent 4xx errors', () => {
   const nestedConnReset = Object.assign(new Error('fetch failed'), {
     cause: Object.assign(new Error('disconnected before secure TLS connection was established'), {
@@ -1329,5 +1408,71 @@ test('Orchestrator shows friendly progress and queue notices by default', async 
     assert.doesNotMatch(queueCard.text, /最近工具|edit_file|revise_all\.py/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Orchestrator shows the active step and then the concrete focus in live cards and queue notices', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-queue-steps-'));
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const config = createTestConfig(tmpDir);
+  const agyBot = new MockBotMessenger('agy', 'ou_agy_bot', 'Antigravity');
+  const acc = new AgyStreamAccumulator();
+  let releaseFirst!: () => void;
+  const firstDone = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  let onProgress: ((update: RunnerProgress) => void) | undefined;
+  const orchestrator = new Orchestrator({
+    config,
+    stateStore: new StateStore(config.stateFile, tmpDir),
+    agyBot,
+    codexBot: new MockBotMessenger('codex', 'ou_codex_bot', 'Codex'),
+    agyRunner: {
+      async run(input) {
+        onProgress = input.onProgress;
+        await firstDone;
+        return { replyText: '订单核对完成' };
+      },
+    },
+    progressPatchIntervalMs: 500,
+  });
+  const message: IncomingMessage = {
+    botId: 'agy', messageId: 'om_steps_1', chatId: 'oc_chat_steps', chatType: 'p2p',
+    senderType: 'user', senderOpenId: 'ou_human_1', senderUnionId: 'on_human_1',
+    messageType: 'text', text: '核对订单', mentionedSelf: true, mentions: [],
+  };
+  const emitTool = (tool_name: string, parameters: Record<string, unknown>) => {
+    now += 500;
+    acc.handleEvent({
+      event: 'step_update', step_update: { step_type: 'tool', state: 'ACTIVE', tool_name, tool_info: { parameters } },
+    }, onProgress);
+  };
+  const steps = [{ title: '收集订单', status: 'done' }, { title: '核对金额', status: 'in_progress' }];
+  try {
+    await orchestrator.handleIncomingMessage(message);
+    await flushMicrotasks(10);
+    assert.ok(onProgress);
+
+    emitTool('view_file', { Path: '/tmp/orders.csv' });
+    emitTool('update_steps', { steps });
+    await orchestrator.handleIncomingMessage({ ...message, messageId: 'om_steps_2', text: '接着核对上月订单' });
+    await flushMicrotasks(10);
+    const stepBody = agyBot.patches.at(-1)?.markdown;
+    assert.equal(stepBody, '⏳ 当前正在：**核对金额**\n\n**任务进度**\n- ✅ 收集订单\n- 🔄 核对金额');
+    assert.match(agyBot.sent.find((m) => m.replyTo === 'om_steps_2')?.text ?? '', /当前任务进展：.*核对金额/);
+
+    emitTool('update_focus', { focus: '正在核对上周的订单金额' });
+    await orchestrator.handleIncomingMessage({ ...message, messageId: 'om_steps_3', text: '汇总差异' });
+    await flushMicrotasks(10);
+    const focusBody = agyBot.patches.at(-1)?.markdown;
+    assert.equal(focusBody, stepBody?.replace('**核对金额**', '**正在核对上周的订单金额**'));
+    const queueBody = agyBot.sent.find((m) => m.replyTo === 'om_steps_3')?.text ?? '';
+    assert.match(queueBody, /当前任务进展：.*正在核对上周的订单金额/);
+    assert.doesNotMatch(queueBody, /最近工具|正在查阅相关资料|orders\.csv/);
+  } finally {
+    releaseFirst();
+    await flushMicrotasks(10);
   }
 });
