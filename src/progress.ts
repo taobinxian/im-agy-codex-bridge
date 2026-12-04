@@ -95,7 +95,7 @@ export function renderFriendlyProgressBody(opts: {
   return parts.join('\n\n');
 }
 
-export const APPEND_ONLY_INITIAL_PROGRESS = '> 🤖 **已收到任务，正在处理中** · 发送 `/stop` 可随时取消';
+export const APPEND_ONLY_INITIAL_PROGRESS = '> ✨ **已收到任务，正在处理中** · 发送 `/stop` 可随时取消';
 export const APPEND_ONLY_KEEPALIVE_MS = 30_000;
 
 export interface AppendOnlyProgressInput {

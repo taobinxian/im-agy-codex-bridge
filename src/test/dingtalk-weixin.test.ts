@@ -1047,7 +1047,7 @@ test('Single-bot DingTalk hides group @ directives during streaming and sends a 
   for (let i = 1; i < streamingFrames.length; i += 1) {
     assert.ok(streamingFrames[i].startsWith(streamingFrames[i - 1]));
   }
-  assert.ok(streamingFrames.some((frame) => frame.startsWith('[Codex]\n\n> 🤖 **已收到任务，正在处理中**') && frame.includes('✍️ 正在整理最终回复...')));
+  assert.ok(streamingFrames.some((frame) => frame.startsWith('[Codex]\n\n> ✨ **已收到任务，正在处理中**') && frame.includes('✍️ 正在整理最终回复...')));
   assert.ok(streams.every((call) => !JSON.stringify(call.body).includes('[AT_USER')));
   const final = streams.at(-1)!;
   const { outTrackId, content } = final.body as { outTrackId: string; content: string };
