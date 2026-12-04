@@ -171,10 +171,28 @@ export async function createAndDeliverAiCard(
     cardTemplateId: opts.cardTemplateId,
     outTrackId,
     callbackType: 'STREAM',
-    cardData: { cardParamMap: { [opts.contentKey]: opts.initialContent, flowStatus: '2' } },
+    cardData: {
+      cardParamMap: {
+        [opts.contentKey]: opts.initialContent,
+        config: JSON.stringify({ autoLayout: true }),
+        flowStatus: '1',
+      },
+    },
     ...space,
   }, accessToken);
   return outTrackId;
+}
+
+export function updateAiCardData(
+  accessToken: string,
+  opts: { outTrackId: string; cardParamMap: Record<string, string> },
+  fetchImpl = fetch,
+) {
+  return jsonRequest(fetchImpl, `${API_BASE}/v1.0/card/instances`, 'card update', {
+    outTrackId: opts.outTrackId,
+    cardData: { cardParamMap: opts.cardParamMap },
+    cardUpdateOptions: { updateCardDataByKey: true },
+  }, accessToken, 'PUT');
 }
 
 export function streamAiCard(

@@ -7,7 +7,7 @@ import type { BotId, DingTalkBotAppConfig } from '../config.js';
 import { chunkMessage, formatPlainAtMentions, validateSendableFilePath, type AtReplacement } from '../mentions.js';
 import {
   createAndDeliverAiCard, DingTalkTokenCache, sendGroupRobotMessage, sendOtoRobotMessage,
-  sendSessionWebhookMarkdown, streamAiCard, uploadDingTalkMedia,
+  sendSessionWebhookMarkdown, streamAiCard, updateAiCardData, uploadDingTalkMedia,
 } from './api.js';
 
 export interface DingTalkRobotPayload {
@@ -201,27 +201,48 @@ export class DingTalkBotClient implements BotMessenger {
     const content = renderMarkdown(markdown, opts, prefix);
     if (!content) return [];
 
+    const isStreamingProgress = opts?.template === 'wathet' && !opts?.title;
+    const chunks = isStreamingProgress ? [content] : chunkMessage(content, this.maxChunkChars);
+    const sent: string[] = [];
     if (this.botConfig.cardTemplateId) {
       try {
-        const common = {
-          robotCode: meta.robotCode,
-          cardTemplateId: this.botConfig.cardTemplateId,
-          contentKey: this.cardContentKey,
-          initialContent: content,
-        };
         const token = await this.tokens.getAccessToken();
-        const outTrackId = await createAndDeliverAiCard(token, meta.conversationType === '2'
-          ? { ...common, conversationType: '2', openConversationId: chatId }
-          : { ...common, conversationType: '1', userId: this.getUserId(meta) }, this.fetchImpl);
-        this.activeCards.set(outTrackId, { chatId });
-        return [outTrackId];
+        for (const chunk of chunks) {
+          const common = {
+            robotCode: meta.robotCode,
+            cardTemplateId: this.botConfig.cardTemplateId,
+            contentKey: this.cardContentKey,
+            initialContent: chunk,
+          };
+          const outTrackId = await createAndDeliverAiCard(token, meta.conversationType === '2'
+            ? { ...common, conversationType: '2', openConversationId: chatId }
+            : { ...common, conversationType: '1', userId: this.getUserId(meta) }, this.fetchImpl);
+          try {
+            await updateAiCardData(token, {
+              outTrackId,
+              cardParamMap: { flowStatus: '2', config: JSON.stringify({ autoLayout: true }) },
+            }, this.fetchImpl);
+          } catch (err) {
+            console.warn(`[DingTalk:${this.id}] AI Card flow status update failed:`, err instanceof Error ? err.message : String(err));
+          }
+          await streamAiCard(token, {
+            outTrackId,
+            key: this.cardContentKey,
+            content: chunk,
+            isFinalize: !isStreamingProgress,
+            isError: opts?.template === 'red',
+          }, this.fetchImpl);
+          if (isStreamingProgress) this.activeCards.set(outTrackId, { chatId });
+          sent.push(outTrackId);
+        }
+        return sent;
       } catch (err) {
         console.warn(`[DingTalk:${this.id}] AI Card delivery failed; sending Markdown:`, err instanceof Error ? err.message : String(err));
       }
     }
 
-    const sent: string[] = [];
-    for (const text of chunkMessage(content, this.maxChunkChars)) {
+    const markdownChunks = isStreamingProgress ? chunkMessage(content, this.maxChunkChars) : chunks.slice(sent.length);
+    for (const text of markdownChunks) {
       if (meta.sessionWebhook && Date.now() + 60_000 < (meta.sessionWebhookExpiredTime ?? 0)) {
         try {
           await sendSessionWebhookMarkdown(meta.sessionWebhook, title, text, undefined, this.fetchImpl);
@@ -240,7 +261,7 @@ export class DingTalkBotClient implements BotMessenger {
     messageId: string, markdown: string, opts?: MarkdownCardOptions, prefix?: string,
   ): Promise<boolean> {
     if (!this.activeCards.has(messageId)) return false;
-    const isFinalize = ['blue', 'green', 'red', 'orange'].some((template) => opts?.template === template);
+    const isFinalize = ['blue', 'green', 'red', 'orange', 'grey'].some((template) => opts?.template === template);
     try {
       await streamAiCard(await this.tokens.getAccessToken(), {
         outTrackId: messageId,

@@ -134,6 +134,7 @@ async function main(): Promise<void> {
     if (shuttingDown) return;
     const orchestrator = new Orchestrator({
       config, stateStore, agyBot, codexBot, singleBotMode, defaultBotId, disableRelay: singleBotMode,
+      finalNewMessageAfterSec: 0,
     });
     orchestrators.push(orchestrator);
     stopHandlers.push(...transports.map((client) => () => client.stop()));

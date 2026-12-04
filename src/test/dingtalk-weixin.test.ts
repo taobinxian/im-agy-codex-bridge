@@ -299,7 +299,63 @@ test('DingTalk acknowledges Stream callbacks before dispatch and uses only fresh
   assert.equal(stream.orders.at(-1), 'disconnect');
 });
 
-test('DingTalk delivers cards to group and DM and streams full Markdown through finalization', async (t) => {
+function assertDingTalkCardStream(
+  call: HttpCall, outTrackId: string, content: string, isFinalize: boolean, isError = false, key = 'markdown',
+): string {
+  assert.equal(call.method, 'PUT');
+  assert.equal(call.url.pathname, '/v1.0/card/streaming');
+  const { guid, ...body } = call.body as { guid: string };
+  assert.match(guid, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(body, { outTrackId, key, content, isFull: true, isFinalize, isError });
+  return guid;
+}
+
+function assertDingTalkCardStarted(call: HttpCall, outTrackId: string): void {
+  assert.equal(call.method, 'PUT');
+  assert.equal(call.url.pathname, '/v1.0/card/instances');
+  assert.deepEqual(call.body, {
+    outTrackId,
+    cardData: { cardParamMap: { flowStatus: '2', config: JSON.stringify({ autoLayout: true }) } },
+    cardUpdateOptions: { updateCardDataByKey: true },
+  });
+}
+
+test('DingTalk streams initial progress and closes progress cards on error, completion or rotation', async (t) => {
+  const stream = fakeDingStream(t);
+  const { calls, fetchImpl } = mockFetch(({ url }) => url.pathname.endsWith('/accessToken') ? dingToken() : json({ success: true }));
+  const client = new DingTalkBotClient({ ...dingBot, cardTemplateId: 'template' }, { ...stream, fetchImpl, cardContentKey: 'markdown' });
+  t.after(() => client.stop());
+  await client.start(async () => undefined);
+  stream.emit(dingGroup);
+  assert.equal(client.supportsCardEdit, true);
+  await client.init();
+  for (const [template, finalContent] of [['red', 'failed'], ['blue', 'done'], ['grey', 'archived']] as const) {
+    const start = calls.length;
+    const [groupId] = await client.sendMarkdownCard('group-id', 'progress', { template: 'wathet' });
+    assert.match(groupId, /^[0-9a-f-]{36}$/);
+    assert.equal(calls.length, start + 3);
+    const [create, update, initial] = calls.slice(start);
+    assert.equal(create.method, 'POST');
+    assert.equal(create.url.pathname, '/v1.0/card/instances/createAndDeliver');
+    assert.deepEqual(create.body, {
+      cardTemplateId: 'template', outTrackId: groupId, callbackType: 'STREAM',
+      cardData: { cardParamMap: { markdown: 'progress', config: JSON.stringify({ autoLayout: true }), flowStatus: '1' } },
+      openSpaceId: 'dtv1.card//IM_GROUP.group-id', imGroupOpenSpaceModel: { supportForward: true },
+      imGroupOpenDeliverModel: { robotCode: 'agy-robot' },
+    });
+    assertDingTalkCardStarted(update, groupId);
+    const initialGuid = assertDingTalkCardStream(initial, groupId, 'progress', false);
+    assert.equal(await client.updateMarkdownCard(groupId, 'working', { template: 'wathet' }), true);
+    const progressGuid = assertDingTalkCardStream(calls[start + 3], groupId, 'working', false);
+    assert.equal(await client.updateMarkdownCard(groupId, finalContent, { template }), true);
+    const finalGuid = assertDingTalkCardStream(calls[start + 4], groupId, finalContent, true, template === 'red');
+    assert.equal(new Set([initialGuid, progressGuid, finalGuid]).size, 3);
+    assert.equal(await client.updateMarkdownCard(groupId, 'closed'), false);
+    assert.equal(calls.length, start + 5);
+  }
+});
+
+test('DingTalk finalizes one-shot cards immediately and splits long replies into finalized cards', async (t) => {
   const stream = fakeDingStream(t);
   const { calls, fetchImpl } = mockFetch(({ url }) => url.pathname.endsWith('/accessToken') ? dingToken() : json({ success: true }));
   const client = new DingTalkBotClient({ ...dingBot, cardTemplateId: 'template' }, { ...stream, fetchImpl, cardContentKey: 'markdown' });
@@ -307,40 +363,79 @@ test('DingTalk delivers cards to group and DM and streams full Markdown through 
   await client.start(async () => undefined);
   stream.emit(dingGroup);
   stream.emit(dingDm);
-  assert.equal(client.supportsCardEdit, true);
-  const [groupId] = await client.sendMarkdownCard('group-id', 'progress');
   const codexBot = createDingTalkAgentMessenger(client, 'codex', 'Codex', '[Codex]');
-  const [dmId] = await codexBot.sendText('dm-id', 'progress');
-  assert.match(groupId, /^[0-9a-f-]{36}$/);
-  assert.notEqual(groupId, dmId);
-  assert.equal(calls[1].url.pathname, '/v1.0/card/instances/createAndDeliver');
-  assert.deepEqual(calls[1].body, {
-    cardTemplateId: 'template', outTrackId: groupId, callbackType: 'STREAM',
-    cardData: { cardParamMap: { markdown: 'progress', flowStatus: '2' } },
-    openSpaceId: 'dtv1.card//IM_GROUP.group-id', imGroupOpenSpaceModel: { supportForward: true },
-    imGroupOpenDeliverModel: { robotCode: 'agy-robot' },
-  });
-  assert.deepEqual(calls[2].body, {
+  const [textId] = await client.sendText('group-id', 'plain text');
+  const [dmId] = await codexBot.sendText('dm-id', 'direct text');
+  const [statusId] = await client.sendMarkdownCard('group-id', 'ready', { template: 'wathet', title: 'Status' });
+  const [errorId] = await client.sendMarkdownCard('group-id', 'failed', { template: 'red' });
+  const firstChunk = 'a'.repeat(client.maxChunkChars - 20);
+  const secondChunk = 'b'.repeat(40);
+  const longIds = await client.sendMarkdownCard('group-id', `${firstChunk}\n${secondChunk}`, { template: 'blue' });
+  assert.equal(longIds.length, 2);
+  assert.equal(new Set([textId, dmId, statusId, errorId, ...longIds]).size, 6);
+
+  assert.deepEqual(calls[4].body, {
     cardTemplateId: 'template', outTrackId: dmId, callbackType: 'STREAM',
-    cardData: { cardParamMap: { markdown: '[Codex]\n\nprogress', flowStatus: '2' } },
+    cardData: { cardParamMap: { markdown: '[Codex]\n\ndirect text', config: JSON.stringify({ autoLayout: true }), flowStatus: '1' } },
     openSpaceId: 'dtv1.card//IM_ROBOT.union-id', imRobotOpenSpaceModel: { supportForward: true },
     imRobotOpenDeliverModel: { spaceType: 'IM_ROBOT', robotCode: 'agy-robot' },
   });
-  assert.equal(await client.updateMarkdownCard(groupId, 'working', { template: 'wathet' }), true);
-  assert.equal(await client.updateMarkdownCard(groupId, 'failed', { template: 'red' }), true);
-  for (const [index, last] of [[3, false], [4, true]] as const) {
-    const call = calls[index];
-    assert.equal(call.method, 'PUT');
-    assert.equal(call.url.pathname, '/v1.0/card/streaming');
-    const { guid, ...body } = call.body as { guid: string };
-    assert.match(guid, /^[0-9a-f-]{36}$/);
-    assert.deepEqual(body, {
-      outTrackId: groupId, key: 'markdown', content: last ? 'failed' : 'working', isFull: true,
-      isFinalize: last, isError: last,
+  const cards = [
+    [textId, 'plain text'], [dmId, '[Codex]\n\ndirect text'], [statusId, '**Status**\n\nready'],
+    [errorId, 'failed'], [longIds[0], firstChunk], [longIds[1], secondChunk],
+  ];
+  for (const [index, [outTrackId, content]] of cards.entries()) {
+    const [create, update, finalize] = calls.slice(1 + 3 * index, 4 + 3 * index);
+    assert.equal(create.url.pathname, '/v1.0/card/instances/createAndDeliver');
+    const card = create.body as { outTrackId: string; cardData: object };
+    assert.deepEqual(card.cardData, {
+      cardParamMap: { markdown: content, config: JSON.stringify({ autoLayout: true }), flowStatus: '1' },
     });
+    assert.equal(card.outTrackId, outTrackId);
+    assertDingTalkCardStarted(update, outTrackId);
+    assertDingTalkCardStream(finalize, outTrackId, content, true, outTrackId === errorId);
+    assert.equal(await client.updateMarkdownCard(outTrackId, 'closed'), false);
   }
-  assert.equal(await client.updateMarkdownCard(groupId, 'closed'), false);
-  assert.equal(calls.length, 5);
+  assert.equal(calls.length, 1 + cards.length * 3);
+});
+
+test('DingTalk streams cards when the flow status update fails and falls back only for unfinished chunks', async (t) => {
+  const stream = fakeDingStream(t);
+  const warning = t.mock.method(console, 'warn', () => undefined);
+  const secondChunk = 'b'.repeat(40);
+  const { calls, fetchImpl } = mockFetch(({ url, body }) => {
+    if (url.pathname.endsWith('/accessToken')) return dingToken();
+    if (url.pathname === '/v1.0/card/instances') return new Response('', { status: 403 });
+    if (url.pathname.endsWith('/streaming') && (body as { content: string }).content === secondChunk) {
+      return new Response('', { status: 403 });
+    }
+    return json({ success: true, messageId: 'markdown-id' });
+  });
+  const client = new DingTalkBotClient({ ...dingBot, cardTemplateId: 'template' }, { ...stream, fetchImpl });
+  t.after(() => client.stop());
+  await client.start(async () => undefined);
+  stream.emit(dingGroup);
+
+  const [progressId] = await client.sendMarkdownCard('group-id', 'progress', { template: 'wathet' });
+  assert.equal(calls.length, 4);
+  assertDingTalkCardStream(calls[3], progressId, 'progress', false, false, 'content');
+  assert.equal(await client.updateMarkdownCard(progressId, 'done', { template: 'blue' }), true);
+
+  const firstChunk = 'a'.repeat(client.maxChunkChars - 20);
+  const ids = await client.sendText('group-id', `${firstChunk}\n${secondChunk}`);
+  assert.equal(ids.length, 2);
+  assertDingTalkCardStream(calls[7], ids[0], firstChunk, true, false, 'content');
+  assert.equal(ids[1], 'markdown-id');
+  const markdownCalls = calls.filter(({ url }) => url.pathname === '/v1.0/robot/groupMessages/send');
+  assert.equal(markdownCalls.length, 1);
+  assert.deepEqual(markdownCalls[0].body, {
+    robotCode: 'agy-robot', openConversationId: 'group-id', msgKey: 'sampleMarkdown',
+    msgParam: JSON.stringify({ title: 'Agy (Test)', text: secondChunk }),
+  });
+  assert.deepEqual(warning.mock.calls.map(({ arguments: [, message] }) => message), [
+    'DingTalk card update returned HTTP 403', 'DingTalk card update returned HTTP 403',
+    'DingTalk card update returned HTTP 403', 'DingTalk card streaming returned HTTP 403',
+  ]);
 });
 
 test('DingTalk falls back from failed cards and sends multipart images and files with OpenAPI', async (t) => {
@@ -366,7 +461,11 @@ test('DingTalk falls back from failed cards and sends multipart images and files
   stream.emit({ ...dingGroup, sessionWebhook: 'https://webhook.example/fresh', sessionWebhookExpiredTime: Date.now() + 120_000 });
   stream.emit(dingDm);
   await client.sendText('group-id', 'fallback after card failure');
+  assert.equal(calls[1].url.pathname, '/v1.0/card/instances/createAndDeliver');
   assert.equal(calls[2].url.href, 'https://webhook.example/fresh');
+  assert.deepEqual(calls[2].body, {
+    msgtype: 'markdown', markdown: { title: 'Agy (Test)', text: 'fallback after card failure' },
+  });
   for (const [chat, fileName, endpoint, msgKey, params] of [
     ['group-id', 'preview.png', '/v1.0/robot/groupMessages/send', 'sampleImageMsg', { photoURL: 'image-media' }],
     ['dm-id', 'report.pdf', '/v1.0/robot/oToMessages/batchSend', 'sampleFile', { mediaId: 'file-media', fileName: 'report.pdf', fileType: 'pdf' }],
@@ -733,6 +832,7 @@ for (const physicalBot of ['agy', 'codex'] as const) {
     const runs: string[] = [];
     const orchestrator = new Orchestrator({
       config, stateStore, agyBot, codexBot, singleBotMode, defaultBotId, disableRelay: true,
+      finalNewMessageAfterSec: 0,
       agyRunner: { async run(input) {
         runs.push(`agy:${input.prompt}`);
         assert.equal(input.disableRelay, true);
@@ -772,21 +872,26 @@ for (const physicalBot of ['agy', 'codex'] as const) {
       const replyPrefix = agent === physicalBot ? '' : agent === 'agy' ? '[Antigravity]\n\n' : '[Codex]\n\n';
       const reply = agent === 'agy' ? '@Build Engineer implement this' : '@Planner review this';
       assert.deepEqual(runs, turns.slice(0, i + 1).map(([, id, task]) => `${id}:${task}`));
-      const [progress, final] = calls.slice(start);
-      assert.equal(calls.length - start, 2);
+      const [progress, startUpdate, initial, final] = calls.slice(start);
+      assert.equal(calls.length - start, 4);
       assert.equal(progress.url.pathname, '/v1.0/card/instances/createAndDeliver');
       const card = progress.body as { outTrackId: string; cardData: { cardParamMap: { content: string } } };
       assert.ok(card.cardData.cardParamMap.content.startsWith(`${replyPrefix}⏳`));
-      assert.equal(final.url.pathname, '/v1.0/card/streaming');
-      const update = final.body as { outTrackId: string; content: string; isFinalize: boolean };
-      assert.equal(update.outTrackId, card.outTrackId);
-      assert.equal(update.isFinalize, true);
+      assertDingTalkCardStarted(startUpdate, card.outTrackId);
+      assertDingTalkCardStream(initial, card.outTrackId, card.cardData.cardParamMap.content, false, false, 'content');
+      const update = final.body as { content: string };
+      assertDingTalkCardStream(final, card.outTrackId, update.content, true, false, 'content');
       assert.ok(update.content.startsWith(`${replyPrefix}${reply}\n\n`), update.content);
     }
+    const statusStart = calls.length;
     stream.emit({ ...dingDm, msgId: 'single-status', text: { content: '/status' } });
-    await eventually(() => calls.length === 2 * turns.length + 2);
-    const statusCard = calls.at(-1)!.body as { cardData: { cardParamMap: { content: string } } };
+    await eventually(() => calls.length === statusStart + 3);
+    const [statusCreate, statusUpdate, statusFinal] = calls.slice(statusStart);
+    assert.equal(statusCreate.url.pathname, '/v1.0/card/instances/createAndDeliver');
+    const statusCard = statusCreate.body as { outTrackId: string; cardData: { cardParamMap: { content: string } } };
     const status = statusCard.cardData.cardParamMap.content;
+    assertDingTalkCardStarted(statusUpdate, statusCard.outTrackId);
+    assertDingTalkCardStream(statusFinal, statusCard.outTrackId, status, true, false, 'content');
     assert.match(status, /工作目录/);
     assert.doesNotMatch(status, /\[(Antigravity|Codex)\]/);
     assert.equal(stream.ack.mock.callCount(), turns.length + 1);
