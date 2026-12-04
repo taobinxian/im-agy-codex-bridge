@@ -4,10 +4,12 @@ import type {
   BotMessenger, IncomingMessage, MarkdownCardOptions, SendLocalFileResult, SendMarkdownCardOptions,
 } from '../channels/types.js';
 import type { BotId, DingTalkBotAppConfig } from '../config.js';
-import { chunkMessage, formatPlainAtMentions, validateSendableFilePath, type AtReplacement } from '../mentions.js';
+import {
+  chunkMessage, formatPlainAtMentions, matchKnownMentions, validateSendableFilePath, type AtReplacement, type AtUserDirective,
+} from '../mentions.js';
 import {
   createAndDeliverAiCard, DingTalkTokenCache, sendGroupRobotMessage, sendOtoRobotMessage,
-  sendSessionWebhookMarkdown, streamAiCard, updateAiCardData, uploadDingTalkMedia,
+  sendSessionWebhookMarkdown, sendSessionWebhookText, streamAiCard, updateAiCardData, uploadDingTalkMedia,
 } from './api.js';
 
 export interface DingTalkRobotPayload {
@@ -20,6 +22,8 @@ export interface DingTalkRobotPayload {
   senderStaffId?: string;
   senderId?: string;
   senderNick?: string;
+  chatbotUserId?: string;
+  atUsers?: Array<{ dingtalkId?: string; staffId?: string }>;
   isInAtList?: boolean;
   sessionWebhook?: string;
   sessionWebhookExpiredTime?: number;
@@ -45,6 +49,10 @@ export function normalizeDingTalkRobotMessage(
   text = text.trim().replace(ownMention, '').trim();
   if (!text) return null;
   const senderUserId = raw.senderStaffId || raw.senderId;
+  const mentionedStaffIds = new Set<string>();
+  for (const entry of raw.atUsers ?? []) {
+    if (entry.staffId && entry.dingtalkId !== raw.chatbotUserId) mentionedStaffIds.add(entry.staffId);
+  }
   return {
     channel: 'dingtalk',
     botId,
@@ -59,7 +67,7 @@ export function normalizeDingTalkRobotMessage(
     messageType: raw.msgtype,
     text,
     mentionedSelf: chatType === 'p2p' || Boolean(raw.isInAtList) || chatType === 'group',
-    mentions: [],
+    mentions: [...mentionedStaffIds].map((id) => ({ key: id, openId: id, name: id })),
   };
 }
 
@@ -83,6 +91,7 @@ export class DingTalkBotClient implements BotMessenger {
 
   private readonly tokens: DingTalkTokenCache;
   private readonly chatContexts = new Map<string, ChatMeta>();
+  private readonly chatMembers = new Map<string, Map<string, string>>();
   private readonly activeCards = new Map<string, { chatId: string }>();
   private readonly fetchImpl: typeof fetch;
   private readonly cardContentKey: string;
@@ -135,7 +144,17 @@ export class DingTalkBotClient implements BotMessenger {
         return;
       }
       if (!raw?.conversationId || (raw.conversationType !== '1' && raw.conversationType !== '2')) return;
-      if (raw.conversationType === '2') this.groupConversationIds.add(raw.conversationId);
+      if (raw.conversationType === '2') {
+        this.groupConversationIds.add(raw.conversationId);
+        if (raw.senderNick && raw.senderStaffId) {
+          let members = this.chatMembers.get(raw.conversationId);
+          if (!members) {
+            members = new Map();
+            this.chatMembers.set(raw.conversationId, members);
+          }
+          members.set(raw.senderNick, raw.senderStaffId);
+        }
+      }
       this.chatContexts.set(raw.conversationId, {
         conversationType: raw.conversationType,
         sessionWebhook: raw.sessionWebhook,
@@ -190,6 +209,57 @@ export class DingTalkBotClient implements BotMessenger {
 
   sendText(chatId: string, text: string, _replyToMessageId?: string): Promise<string[]> {
     return this.sendMarkdownCard(chatId, text);
+  }
+
+  async sendGroupAtNotice(
+    chatId: string, opts: { atUsers: AtUserDirective[]; atAll?: boolean; replyText?: string },
+  ): Promise<string[]> {
+    const meta = this.getChatMeta(chatId);
+    if (meta?.conversationType !== '2') return [];
+
+    const knownMentions = matchKnownMentions(opts.replyText ?? '', this.chatMembers.get(chatId) ?? new Map());
+    const atUsers = new Map<string, AtUserDirective>();
+    for (const user of [...opts.atUsers, ...knownMentions]) {
+      const existing = atUsers.get(user.userId);
+      if (!existing || (!existing.name && user.name)) atUsers.set(user.userId, user);
+    }
+    if (!opts.atAll && atUsers.size === 0) return [];
+
+    const userIds = [...atUsers.keys()];
+    const parts = [...(opts.atAll ? ['@所有人'] : []), ...userIds.map((id) => `@${id}`)];
+    const text = `${parts.join(' ')} 👆 请查看上方回复`;
+    if (meta.sessionWebhook && Date.now() + 60_000 < (meta.sessionWebhookExpiredTime ?? 0)) {
+      await sendSessionWebhookText(meta.sessionWebhook, text, { atUserIds: userIds, isAtAll: Boolean(opts.atAll) }, this.fetchImpl);
+      return [];
+    }
+
+    const { cardTemplateId } = this.botConfig;
+    if (!cardTemplateId) return [];
+    const token = await this.tokens.getAccessToken();
+    const outTrackId = await createAndDeliverAiCard(token, {
+      robotCode: meta.robotCode,
+      cardTemplateId,
+      contentKey: this.cardContentKey,
+      initialContent: text,
+      conversationType: '2',
+      openConversationId: chatId,
+      atUserIds: {
+        ...(opts.atAll ? { '@ALL': '@ALL' } : {}),
+        ...Object.fromEntries([...atUsers.values()].map(({ userId, name }) => [userId, name || userId])),
+      },
+    }, this.fetchImpl);
+    await updateAiCardData(token, {
+      outTrackId,
+      cardParamMap: { flowStatus: '2', config: JSON.stringify({ autoLayout: true }) },
+    }, this.fetchImpl);
+    await streamAiCard(token, {
+      outTrackId,
+      key: this.cardContentKey,
+      content: text,
+      isFinalize: true,
+      isError: false,
+    }, this.fetchImpl);
+    return [outTrackId];
   }
 
   async sendMarkdownCard(
@@ -313,6 +383,7 @@ export function createDingTalkAgentMessenger(
     formatAtMentions: transport.formatAtMentions.bind(transport),
     sendText: (chatId, text, replyToMessageId) =>
       transport.sendMarkdownCard(chatId, text, { replyToMessageId }, replyPrefix),
+    sendGroupAtNotice: transport.sendGroupAtNotice.bind(transport),
     sendMarkdownCard: (chatId, markdown, opts) => transport.sendMarkdownCard(chatId, markdown, opts, replyPrefix),
     updateMarkdownCard: (messageId, markdown, opts) =>
       transport.updateMarkdownCard(messageId, markdown, opts, replyPrefix),

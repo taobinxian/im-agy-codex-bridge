@@ -11,6 +11,7 @@ import type {
 import type { AppConfig, BotId } from './config.js';
 import {
   chunkMessage,
+  extractAtUserDirectives,
   extractFileDirectives,
   extractPeerMentions,
   formatFeishuCardAtMentions,
@@ -61,6 +62,20 @@ interface ActiveTurnHandle {
   statusLine: string;
   lastToolEvent?: string;
   controller: AbortController;
+}
+
+interface BotTurnParams {
+  targetBot: BotId;
+  sessionKey: string;
+  chatId: string;
+  chatType: 'p2p' | 'group';
+  prompt: string;
+  senderName: string;
+  senderUserId?: string;
+  inboundMentionUserIds?: string[];
+  senderRole: 'user' | BotId;
+  replyToMessageId?: string;
+  hopCount: number;
 }
 
 const DEFAULT_DEDUP_TTL_MS = 10 * 60 * 1000;
@@ -334,6 +349,8 @@ export class Orchestrator {
       chatType: msg.chatType,
       prompt,
       senderName: activeSenderName,
+      senderUserId: msg.senderUserId,
+      inboundMentionUserIds: msg.mentions.map((m) => m.openId).filter((id): id is string => Boolean(id)),
       senderRole: 'user',
       replyToMessageId: msg.messageId,
       hopCount: 0,
@@ -540,17 +557,7 @@ export class Orchestrator {
     return undefined;
   }
 
-  private enqueueBotTurn(params: {
-    targetBot: BotId;
-    sessionKey: string;
-    chatId: string;
-    chatType: 'p2p' | 'group';
-    prompt: string;
-    senderName: string;
-    senderRole: 'user' | BotId;
-    replyToMessageId?: string;
-    hopCount: number;
-  }): void {
+  private enqueueBotTurn(params: BotTurnParams): void {
     const queueKey = `${params.targetBot}:${params.sessionKey}`;
     const ahead = this.pendingCounts.get(queueKey) ?? 0;
     this.pendingCounts.set(queueKey, ahead + 1);
@@ -582,17 +589,7 @@ export class Orchestrator {
     this.queues.set(queueKey, next);
   }
 
-  private async executeBotTurn(params: {
-    targetBot: BotId;
-    sessionKey: string;
-    chatId: string;
-    chatType: 'p2p' | 'group';
-    prompt: string;
-    senderName: string;
-    senderRole: 'user' | BotId;
-    replyToMessageId?: string;
-    hopCount: number;
-  }): Promise<void> {
+  private async executeBotTurn(params: BotTurnParams): Promise<void> {
     if (this.shuttingDown) return;
     const bot = this.bots[params.targetBot];
     const supportsCardEdit = bot.supportsCardEdit !== false;
@@ -647,8 +644,8 @@ export class Orchestrator {
           .join('\n');
         parts.push(`**执行步骤**\n${recentTools}`);
       }
-      if (partialText.trim()) {
-        const cleanPartial = partialText.trim();
+      const cleanPartial = extractAtUserDirectives(partialText, true).cleanedText;
+      if (cleanPartial) {
         const preview =
           cleanPartial.length > livePreviewLimit
             ? `...(前文已省略)...\n${cleanPartial.slice(-livePreviewLimit)}`
@@ -818,6 +815,8 @@ export class Orchestrator {
           cwd: session.cwd,
           prompt: params.prompt,
           senderName: params.senderName,
+          senderUserId: params.senderUserId,
+          inboundMentionUserIds: params.inboundMentionUserIds,
           senderRole: params.senderRole === 'codex' ? 'codex' : 'user',
           channel: this.channel,
           chatType: params.chatType,
@@ -838,6 +837,8 @@ export class Orchestrator {
           epoch: session.codexSessionEpoch,
           prompt: params.prompt,
           senderName: params.senderName,
+          senderUserId: params.senderUserId,
+          inboundMentionUserIds: params.inboundMentionUserIds,
           senderRole: params.senderRole === 'agy' ? 'agy' : 'user',
           channel: this.channel,
           chatType: params.chatType,
@@ -856,15 +857,16 @@ export class Orchestrator {
 
       const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
       const { files: fileDirectives, cleanedText: textWithoutFiles } = extractFileDirectives(rawReply);
+      const atDirectives = extractAtUserDirectives(textWithoutFiles);
 
       const peerTarget: PeerTarget = {
         id: peerBotId,
         names: this.getPeerNames(peerBotId),
       };
-      const peerMention = extractPeerMentions(textWithoutFiles, [peerTarget]);
+      const peerMention = extractPeerMentions(atDirectives.cleanedText, [peerTarget]);
 
       const displayMarkdown =
-        textWithoutFiles || (fileDirectives.length > 0 ? '📎 已生成附件，见下方文件：' : '（已完成）');
+        atDirectives.cleanedText || (fileDirectives.length > 0 ? '📎 已生成附件，见下方文件：' : '（已完成）');
       const replacements = this.getAtReplacements();
       const formattedMarkdown = bot.formatAtMentions
         ? bot.formatAtMentions(displayMarkdown, replacements)
@@ -917,6 +919,18 @@ export class Orchestrator {
       }
       this.markSentMessageIds(sentIds);
 
+      if (params.chatType === 'group' && bot.sendGroupAtNotice) {
+        const noticeIds = await bot.sendGroupAtNotice(params.chatId, {
+          atUsers: atDirectives.atUsers,
+          atAll: atDirectives.atAll,
+          replyText: atDirectives.cleanedText,
+        }).catch((err) => {
+          console.warn('[Orchestrator] Failed to send group @ notice:', err);
+          return [];
+        });
+        this.markSentMessageIds(noticeIds);
+      }
+
       for (const fileItem of fileDirectives) {
         const uploadRes = await bot.sendLocalFile(
           params.chatId,
@@ -960,7 +974,7 @@ export class Orchestrator {
           return;
         }
 
-        const relayTask = peerMention.cleanedText || textWithoutFiles || rawReply;
+        const relayTask = peerMention.cleanedText || atDirectives.cleanedText;
         this.enqueueBotTurn({
           targetBot: peerBotId,
           sessionKey: params.sessionKey,

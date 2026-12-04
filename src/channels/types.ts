@@ -57,6 +57,10 @@ export interface BotMessenger {
   sendTyping?(chatId: string, active: boolean): Promise<void>;
   formatAtMentions?(text: string, replacements: AtReplacement[]): string;
   sendText(chatId: string, text: string, replyToMessageId?: string): Promise<string[]>;
+  sendGroupAtNotice?(
+    chatId: string,
+    opts: { atUsers: Array<{ userId: string; name?: string }>; atAll?: boolean; replyText?: string },
+  ): Promise<string[]>;
   sendMarkdownCard(
     chatId: string,
     markdown: string,

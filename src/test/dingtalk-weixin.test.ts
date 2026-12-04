@@ -12,7 +12,7 @@ import { DingTalkTokenCache, sendSessionWebhookMarkdown } from '../dingtalk/api.
 import {
   createDingTalkAgentMessenger, DingTalkBotClient, normalizeDingTalkRobotMessage, type DingTalkRobotPayload,
 } from '../dingtalk/bot-client.js';
-import { formatPlainAtMentions, validateSendableFilePath } from '../mentions.js';
+import { extractAtUserDirectives, formatPlainAtMentions, validateSendableFilePath } from '../mentions.js';
 import { Orchestrator } from '../orchestrator.js';
 import { buildAgyPrompt } from '../runners/agy-runner.js';
 import { buildCodexPrompt } from '../runners/codex-runner.js';
@@ -182,6 +182,15 @@ const dingGroup: DingTalkRobotPayload = {
 const dingDm: DingTalkRobotPayload = {
   ...dingGroup, conversationId: 'dm-id', conversationType: '1', senderStaffId: undefined,
 };
+const dingInboundMentions = {
+  chatbotUserId: 'robot-user',
+  atUsers: [
+    { dingtalkId: 'robot-user', staffId: 'robot-staff' },
+    { dingtalkId: 'human-user', staffId: 'staff-2' },
+    { dingtalkId: 'human-user', staffId: 'staff-2' },
+    { dingtalkId: 'no-staff-id' },
+  ],
+};
 
 test('DingTalk normalizes mentioned group text, direct rich text and audio recognition', () => {
   assert.deepEqual(normalizeDingTalkRobotMessage(dingGroup, 'agy', dingBot.name), {
@@ -201,6 +210,26 @@ test('DingTalk normalizes mentioned group text, direct rich text and audio recog
   assert.equal(audio?.text, 'speech');
   assert.equal(normalizeDingTalkRobotMessage({ ...dingGroup, msgtype: 'picture' }, 'agy', dingBot.name), null);
   assert.equal(normalizeDingTalkRobotMessage({ ...dingGroup, conversationType: 'unknown' }, 'agy', dingBot.name), null);
+});
+
+test('DingTalk exposes only human staff IDs in group mentions and bot prompts', (t) => {
+  configEnv(t, { DINGTALK_AGY_CLIENT_ID: 'app-agy', DINGTALK_AGY_CLIENT_SECRET: 'synthetic' });
+  const config = loadTestConfig('dingtalk');
+  const msg = normalizeDingTalkRobotMessage({ ...dingGroup, ...dingInboundMentions }, 'agy', dingBot.name)!;
+  assert.deepEqual(msg.mentions, [{ key: 'staff-2', openId: 'staff-2', name: 'staff-2' }]);
+  const input = {
+    channel: 'dingtalk' as const, chatType: msg.chatType, prompt: msg.text, cwd: '/tmp',
+    sessionKey: 'dt:group-id', epoch: 0, senderRole: 'user' as const, senderName: msg.senderDisplayName!,
+    senderUserId: msg.senderUserId, inboundMentionUserIds: msg.mentions.map((mention) => mention.openId!),
+    recentMessages: [],
+  };
+  for (const buildPrompt of [buildAgyPrompt, buildCodexPrompt]) {
+    const groupPrompt = buildPrompt(input, config);
+    assert.match(groupPrompt, /Alice \(userId: staff-id\)/);
+    assert.match(groupPrompt, /\[本条消息同时 @ 了以下群成员 userId: staff-2\]/);
+    assert.match(groupPrompt, /钉钉[^\n]*发文件[^\n]*\][\s\S]*\[AT_USER:<userId>:<姓名>\][^\n]*\[AT_ALL\]/);
+    assert.doesNotMatch(buildPrompt({ ...input, chatType: 'p2p' }, config), /userId|\[AT_ALL\]/);
+  }
 });
 
 interface HttpCall {
@@ -319,6 +348,61 @@ function assertDingTalkCardStarted(call: HttpCall, outTrackId: string): void {
     cardUpdateOptions: { updateCardDataByKey: true },
   });
 }
+
+test('DingTalk sends group @ notices to explicit users and known members using a fresh session webhook', async (t) => {
+  const stream = fakeDingStream(t);
+  const { calls, fetchImpl } = mockFetch(() => json({ errcode: 0 }));
+  const client = new DingTalkBotClient(dingBot, { ...stream, fetchImpl });
+  t.after(() => client.stop());
+  await client.start(async () => undefined);
+  const fresh = { sessionWebhook: 'https://webhook.example/session', sessionWebhookExpiredTime: Date.now() + 120_000 };
+  stream.emit({ ...dingGroup, ...fresh, senderNick: '杨正云', senderStaffId: 'staff-2' });
+  stream.emit({ ...dingGroup, ...fresh });
+  stream.emit({ ...dingDm, ...fresh });
+
+  const { atUsers, cleanedText: replyText } = extractAtUserDirectives('请 @杨正云 查看。\n[AT_USER:staff-3:李雷]');
+  assert.deepEqual(await client.sendGroupAtNotice('dm-id', { atUsers, replyText }), []);
+  assert.deepEqual(await client.sendGroupAtNotice('group-id', { atUsers: [], replyText: '`@杨正云`' }), []);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(await client.sendGroupAtNotice('group-id', { atUsers, replyText }), []);
+  assert.equal(calls[0].method, 'POST');
+  assert.equal(calls[0].url.href, fresh.sessionWebhook);
+  assert.deepEqual(calls[0].body, {
+    msgtype: 'text', text: { content: '@staff-3 @staff-2 👆 请查看上方回复' },
+    at: { atUserIds: ['staff-3', 'staff-2'], isAtAll: false },
+  });
+  await client.sendGroupAtNotice('group-id', { atUsers: [], atAll: true });
+  assert.deepEqual(calls[1].body, {
+    msgtype: 'text', text: { content: '@所有人 👆 请查看上方回复' },
+    at: { atUserIds: [], isAtAll: true },
+  });
+  stream.emit({ ...dingGroup, ...fresh, sessionWebhookExpiredTime: Date.now() - 1 });
+  assert.deepEqual(await client.sendGroupAtNotice('group-id', { atUsers }), []);
+  assert.equal(calls.length, 2);
+});
+
+test('DingTalk delivers and finalizes a group @ notice card when the session webhook expires', async (t) => {
+  const stream = fakeDingStream(t);
+  const { calls, fetchImpl } = mockFetch(({ url }) => url.pathname.endsWith('/accessToken') ? dingToken() : json({ success: true }));
+  const client = new DingTalkBotClient({ ...dingBot, cardTemplateId: 'template' }, { ...stream, fetchImpl });
+  t.after(() => client.stop());
+  await client.start(async () => undefined);
+  stream.emit({
+    ...dingGroup, senderNick: '杨正云', senderStaffId: 'staff-2',
+    sessionWebhook: 'https://webhook.example/session', sessionWebhookExpiredTime: Date.now() - 1,
+  });
+  const [outTrackId] = await client.sendGroupAtNotice('group-id', {
+    atUsers: [{ userId: 'staff-2' }, { userId: 'staff-3' }], atAll: true, replyText: '@杨正云',
+  });
+  assert.equal(calls.length, 4);
+  const [, create, update, finalize] = calls;
+  assert.equal(create.url.pathname, '/v1.0/card/instances/createAndDeliver');
+  assert.deepEqual((create.body as { imGroupOpenDeliverModel: unknown }).imGroupOpenDeliverModel, {
+    robotCode: 'agy-robot', atUserIds: { '@ALL': '@ALL', 'staff-2': '杨正云', 'staff-3': 'staff-3' },
+  });
+  assertDingTalkCardStarted(update, outTrackId);
+  assertDingTalkCardStream(finalize, outTrackId, '@所有人 @staff-2 @staff-3 👆 请查看上方回复', true, false, 'content');
+});
 
 test('DingTalk streams initial progress and closes progress cards on error, completion or rotation', async (t) => {
   const stream = fakeDingStream(t);
@@ -808,6 +892,59 @@ test('DingTalk relays group work locally using the peer bot robot code and keeps
   assert.equal(orchestrator.getSessionKey({ channel: 'telegram', chatId: 'group-id' }), 'tg:group-id');
   assert.equal(orchestrator.getSessionKey({ channel: 'feishu', chatId: 'group-id' }), 'group-id');
   assert.deepEqual(stateStore.getSession('wx:group-id').recentMessages, []);
+});
+
+test('Single-bot DingTalk hides group @ directives during streaming and sends a notice after the final card', async (t) => {
+  const dir = configEnv(t, {
+    DINGTALK_AGY_CLIENT_ID: 'single-client', DINGTALK_AGY_CLIENT_SECRET: 'synthetic',
+    DINGTALK_AGY_CARD_TEMPLATE_ID: 'single-template',
+  });
+  const config = loadTestConfig('dingtalk');
+  const stream = fakeDingStream(t);
+  const { calls, fetchImpl } = mockFetch(({ url }) => url.pathname.endsWith('/accessToken') ? dingToken() : json({ success: true }));
+  const transport = new DingTalkBotClient(config.dingtalk!.agyBot!, { ...stream, fetchImpl });
+  t.after(() => transport.stop());
+  const stateStore = new StateStore(path.join(dir, 'bridge.json'), dir);
+  const replyText = '请查看处理结果。\n\n[AT_USER:staff-2:杨正云]';
+  const webhook = 'https://webhook.example/session';
+  const orchestrator = new Orchestrator({
+    config, stateStore, singleBotMode: true, defaultBotId: 'agy', disableRelay: true,
+    agyBot: transport,
+    codexBot: createDingTalkAgentMessenger(transport, 'codex', 'Codex', '[Codex]'),
+    progressPatchIntervalMs: 1, finalNewMessageAfterSec: 0,
+    codexRunner: {
+      async run(input) {
+        assert.equal(input.senderUserId, 'staff-id');
+        assert.deepEqual(input.inboundMentionUserIds, ['staff-2']);
+        input.onProgress?.({ partialText: '请查看处理结果。\n\n[AT_USER:staff-' });
+        await eventually(() => calls.length >= 5);
+        input.onProgress?.({ partialText: replyText });
+        await eventually(() => calls.length >= 6);
+        return { replyText, sessionName: 'dt-mention' };
+      },
+      async closeSession() {},
+    },
+  });
+  await transport.start((msg) => orchestrator.handleIncomingMessage(msg));
+  stream.emit({
+    ...dingGroup, ...dingInboundMentions, text: { content: '/codex 发群提醒' },
+    sessionWebhook: webhook, sessionWebhookExpiredTime: Date.now() + 120_000,
+  });
+  await eventually(() => stateStore.getSession('dt:group-id').recentMessages.some((message) => message.senderRole === 'codex'));
+  const cardStreams = calls.filter((call) => call.url.pathname === '/v1.0/card/streaming');
+  assert.ok(cardStreams.some((call) => JSON.stringify(call.body).includes('请查看处理结果。 ▌')));
+  assert.ok(cardStreams.every((call) => !JSON.stringify(call.body).includes('[AT_USER')));
+  const final = cardStreams.at(-1)!;
+  const { outTrackId, content } = final.body as { outTrackId: string; content: string };
+  assertDingTalkCardStream(final, outTrackId, content, true, false, 'content');
+  assert.match(content, /^\[Codex\]\n\n请查看处理结果。\n\n✅ 完成/);
+  const notice = calls.at(-1)!;
+  assert.equal(calls.at(-2), final);
+  assert.equal(notice.url.href, webhook);
+  assert.deepEqual(notice.body, {
+    msgtype: 'text', text: { content: '@staff-2 👆 请查看上方回复' },
+    at: { atUserIds: ['staff-2'], isAtAll: false },
+  });
 });
 
 for (const physicalBot of ['agy', 'codex'] as const) {

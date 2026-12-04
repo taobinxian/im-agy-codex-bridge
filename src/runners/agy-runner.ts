@@ -8,6 +8,8 @@ export interface AgyRunInput {
   cwd: string;
   prompt: string;
   senderName: string;
+  senderUserId?: string;
+  inboundMentionUserIds?: string[];
   senderRole: 'user' | 'codex';
   channel?: ChannelKind;
   chatType?: 'p2p' | 'group';
@@ -178,6 +180,8 @@ export function buildAgyPrompt(input: AgyRunInput, config: AppConfig): string {
     : [config[channel]?.agyBot.name, config[channel]?.codexBot.name];
   const [agyName = config.agyBot.name, codexName = config.codexBot.name] = agentNames;
   const isDm = input.chatType === 'p2p';
+  const isDingTalkGroup = channel === 'dingtalk' && !isDm;
+  const senderId = isDingTalkGroup && input.senderUserId ? ` (userId: ${input.senderUserId})` : '';
   const recentBlock =
     input.recentMessages.length > 0
       ? input.recentMessages
@@ -214,6 +218,9 @@ export function buildAgyPrompt(input: AgyRunInput, config: AppConfig): string {
           ? '回复会以微信纯文本显示，请使用简洁段落和列表，避免 HTML 和复杂 Markdown 表格。'
           : `回复以${channelLabel} Markdown 展示，请使用标准 Markdown（标题、列表、代码块、链接）。`,
         `每个本地附件指令单独占一行：\`[SEND_FILE:/绝对路径/文件名]\` 或 \`[SEND_IMAGE:/绝对路径/图片]\`。`,
+        ...(isDingTalkGroup ? [
+          '如需在钉钉群里真正 @ 某位同事（触发蓝字高亮和提醒），请在回复末尾单独一行输出 `[AT_USER:<userId>:<姓名>]`（或 `[AT_ALL]`）；若未知对方 userId，可先用 `dws aisearch` 或 `dws contact` 查询其企业 userId（staffId）。',
+        ] : []),
       ] : [
         `[飞书消息展示与发文件能力]`,
         `1. 你的回复会以飞书卡片 Markdown (Card 2.0) 渲染，支持标题、加粗、列表、表格、代码块和链接，请直接使用标准 Markdown。`,
@@ -233,7 +240,9 @@ export function buildAgyPrompt(input: AgyRunInput, config: AppConfig): string {
     `[近期对话记录]`,
     recentBlock,
     ``,
-    `[当前收到的消息 — 发送者: ${input.senderName}]`,
+    `[当前收到的消息 — 发送者: ${input.senderName}${senderId}]`,
+    ...(isDingTalkGroup && input.inboundMentionUserIds?.length
+      ? [`[本条消息同时 @ 了以下群成员 userId: ${input.inboundMentionUserIds.join(', ')}]`] : []),
     input.prompt,
   ].join('\n');
 }

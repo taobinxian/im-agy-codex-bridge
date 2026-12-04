@@ -10,6 +10,8 @@ export interface CodexRunInput {
   epoch: number;
   prompt: string;
   senderName: string;
+  senderUserId?: string;
+  inboundMentionUserIds?: string[];
   senderRole: 'user' | 'agy';
   channel?: ChannelKind;
   chatType?: 'p2p' | 'group';
@@ -63,6 +65,8 @@ export function buildCodexPrompt(input: CodexRunInput, config: AppConfig): strin
     : [config[channel]?.agyBot.name, config[channel]?.codexBot.name];
   const [agyName = config.agyBot.name, codexName = config.codexBot.name] = agentNames;
   const isDm = input.chatType === 'p2p';
+  const isDingTalkGroup = channel === 'dingtalk' && !isDm;
+  const senderId = isDingTalkGroup && input.senderUserId ? ` (userId: ${input.senderUserId})` : '';
   const recentBlock =
     input.recentMessages.length > 0
       ? input.recentMessages
@@ -90,6 +94,9 @@ export function buildCodexPrompt(input: CodexRunInput, config: AppConfig): strin
           ? '回复会以微信纯文本显示，请使用简洁段落和列表，避免 HTML 和复杂 Markdown 表格。'
           : `回复以${channelLabel} Markdown 展示，请使用标准 Markdown（标题、列表、代码块、链接）。`,
         `每个本地附件指令单独占一行：\`[SEND_FILE:/绝对路径/文件名]\` 或 \`[SEND_IMAGE:/绝对路径/图片]\`。`,
+        ...(isDingTalkGroup ? [
+          '如需在钉钉群里真正 @ 某位同事（触发蓝字高亮和提醒），请在回复末尾单独一行输出 `[AT_USER:<userId>:<姓名>]`（或 `[AT_ALL]`）；若未知对方 userId，可先用 `dws aisearch` 或 `dws contact` 查询其企业 userId（staffId）。',
+        ] : []),
       ] : [
         `[飞书展示与发文件规则]`,
         `1. 你的回复会以飞书卡片 Markdown (Card 2.0) 渲染，请直接使用标准 Markdown（标题、表格、代码块、列表）。`,
@@ -100,7 +107,9 @@ export function buildCodexPrompt(input: CodexRunInput, config: AppConfig): strin
     isDm ? `[${channelLabel}单聊任务]` : `[${channelLabel}协作群任务]`,
     `你的身份: ${codexName} (OpenAI Codex 编程执行体)`,
     `当前工作目录 (cwd): ${input.cwd}`,
-    `派发人: ${input.senderName}`,
+    `派发人: ${input.senderName}${senderId}`,
+    ...(isDingTalkGroup && input.inboundMentionUserIds?.length
+      ? [`[本条消息同时 @ 了以下群成员 userId: ${input.inboundMentionUserIds.join(', ')}]`] : []),
     ``,
     ...displayRules,
     ``,

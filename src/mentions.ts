@@ -20,6 +20,17 @@ export interface AtReplacement {
   displayName: string;
 }
 
+export interface AtUserDirective {
+  userId: string;
+  name?: string;
+}
+
+export interface ExtractedAtUsersResult {
+  atUsers: AtUserDirective[];
+  atAll: boolean;
+  cleanedText: string;
+}
+
 export interface FileDirective {
   path: string;
   kind: 'auto' | 'image';
@@ -62,12 +73,12 @@ function escapeRegExp(value: string): string {
 }
 
 /**
- * Splits markdown-ish text into code spans (fenced ``` blocks or inline `...`)
+ * Splits markdown-ish text into code spans (including fenced blocks still streaming)
  * and plain prose segments so @Bot detection and <at> formatting never touch code.
  */
 export function splitCodeSpans(text: string): TextSegment[] {
   const segments: TextSegment[] = [];
-  const codePattern = /```[\s\S]*?```|`[^`\n]+`/g;
+  const codePattern = /```(?:[\s\S]*?```|[\s\S]*$)|`[^`\n]+`/g;
   let lastIndex = 0;
 
   for (const match of text.matchAll(codePattern)) {
@@ -106,6 +117,54 @@ function buildMentionRegex(names: string[]): RegExp | null {
     `(^|[\\s\\p{P}])@(${alternation})(?=$|[\\s\\p{P}:：,，.。!！?？;；、])`,
     'giu',
   );
+}
+
+export function extractAtUserDirectives(text: string, isStreaming = false): ExtractedAtUsersResult {
+  const atUsers = new Map<string, AtUserDirective>();
+  let atAll = false;
+  const directiveRegex = /(?:^[ \t]*)?\[(?:AT_USER[ \t]*:([^:\]\r\n]+)(?::([^\]\r\n]*))?|AT_ALL)\](?:[ \t]*(?=\r?$))?/gim;
+  const cleanedText = splitCodeSpans(text).map((seg, index, segments) => {
+    if (seg.isCode) return seg.text;
+    let prose = seg.text;
+    if (isStreaming && index === segments.length - 1) {
+      const pending = prose.match(/\[[^[\]\r\n]*$/)?.[0];
+      if (pending && (
+        ['[AT_USER', '[AT_ALL'].some((token) => token.startsWith(pending.toUpperCase()))
+        || /^\[AT_USER[ \t]*(?::|$)/i.test(pending)
+      )) {
+        prose = prose.slice(0, -pending.length);
+      }
+    }
+    return prose.replace(directiveRegex, (full, rawId?: string, rawName?: string) => {
+      if (rawId === undefined) {
+        atAll = true;
+      } else {
+        const userId = rawId.trim();
+        if (!userId) return full;
+        const name = rawName?.trim();
+        const existing = atUsers.get(userId);
+        if (!existing || (!existing.name && name)) {
+          atUsers.set(userId, name ? { userId, name } : { userId });
+        }
+      }
+      return '';
+    }).replace(/\n{3,}/g, '\n\n');
+  }).join('').trim();
+
+  return { atUsers: [...atUsers.values()], atAll, cleanedText };
+}
+
+export function matchKnownMentions(text: string, members: ReadonlyMap<string, string>): AtUserDirective[] {
+  const regex = buildMentionRegex([...members.keys()]);
+  if (!regex) return [];
+
+  const names = new Map([...members].map(([name, userId]) => [name.trim().toLowerCase(), { userId, name }]));
+  const matches = new Map<string, AtUserDirective>();
+  for (const [, , matchedName] of stripCodeSpans(text).matchAll(regex)) {
+    const member = names.get(matchedName.toLowerCase());
+    if (member && !matches.has(member.userId)) matches.set(member.userId, member);
+  }
+  return [...matches.values()];
 }
 
 /**

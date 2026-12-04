@@ -16,11 +16,13 @@ import {
 } from '../feishu/bot-client.js';
 import {
   chunkMessage,
+  extractAtUserDirectives,
   extractFileDirectives,
   extractPeerMentions,
   formatFeishuAtMentions,
   formatFeishuCardAtMentions,
   formatTelegramAtMentions,
+  matchKnownMentions,
   parseSlashCommand,
   validateSendableFilePath,
   type AtReplacement,
@@ -31,6 +33,32 @@ import { runChildProcess } from '../runners/process-utils.js';
 import { StateStore } from '../state.js';
 import { normalizeTelegramUpdate } from '../telegram/bot-client.js';
 import { markdownToTelegramHtml } from '../telegram/format.js';
+
+test('extractAtUserDirectives removes only prose directives and keeps the first non-empty name for each staff ID', () => {
+  const example = '示例 `[AT_ALL]`\n```text\n[AT_USER:example:示例]\n\n\n```';
+  const reply = `说明\n[AT_USER:staff-1]\n[at_user : staff-1 : 杨正云]\n[AT_USER:staff-1:其他名字]\n[AT_USER:staff-2:]\n\n${example}\n[at_all]`;
+  assert.deepEqual(extractAtUserDirectives(reply), {
+    atUsers: [{ userId: 'staff-1', name: '杨正云' }, { userId: 'staff-2' }],
+    atAll: true,
+    cleanedText: `说明\n\n${example}`,
+  });
+  assert.deepEqual(extractAtUserDirectives(example), { atUsers: [], atAll: false, cleanedText: example });
+  const openFence = '示例\n```text\n[AT_USER:example:示例]\n[AT_ALL]';
+  assert.deepEqual(extractAtUserDirectives(openFence, true), { atUsers: [], atAll: false, cleanedText: openFence });
+});
+
+test('matchKnownMentions honors name boundaries and only notifies each known member once', () => {
+  const members = new Map([
+    ['杨', 'short'], ['杨正云', 'staff-1'], ['杨老师', 'staff-1'], ['杨正云 老师', 'staff-2'],
+    ['Alice', 'alice'], ['Other', 'other'],
+  ]);
+  const text = '请 @杨正云 老师、@杨正云：看一下，@杨老师，@aLiCe。 `@Other`\n```text\n@Other\n```\nmail@Other.com @OtherSuffix';
+  assert.deepEqual(matchKnownMentions(text, members), [
+    { userId: 'staff-2', name: '杨正云 老师' },
+    { userId: 'staff-1', name: '杨正云' },
+    { userId: 'alice', name: 'Alice' },
+  ]);
+});
 
 test('extractPeerMentions detects mentions outside code spans and ignores inside code spans', () => {
   const targets = [{ id: 'codex' as const, names: ['Codex', 'codex'] }];

@@ -107,6 +107,18 @@ export function sendSessionWebhookMarkdown(
   });
 }
 
+export function sendSessionWebhookText(
+  webhookUrl: string, content: string, opts?: { atUserIds?: string[]; isAtAll?: boolean }, fetchImpl = fetch,
+) {
+  const atUserIds = opts?.atUserIds ?? [];
+  const isAtAll = Boolean(opts?.isAtAll);
+  return jsonRequest(fetchImpl, webhookUrl, 'sessionWebhook', {
+    msgtype: 'text',
+    text: { content },
+    ...(atUserIds.length || isAtAll ? { at: { atUserIds, isAtAll } } : {}),
+  });
+}
+
 interface RobotMessage {
   robotCode: string;
   msgKey: string;
@@ -150,7 +162,7 @@ type DeliverOptions = {
   contentKey: string;
   initialContent: string;
 } & (
-  | { conversationType: '2'; openConversationId: string }
+  | { conversationType: '2'; openConversationId: string; atUserIds?: Record<string, string> }
   | { conversationType: '1'; userId: string }
 );
 
@@ -161,7 +173,10 @@ export async function createAndDeliverAiCard(
   const space = opts.conversationType === '2' ? {
     openSpaceId: `dtv1.card//IM_GROUP.${opts.openConversationId}`,
     imGroupOpenSpaceModel: { supportForward: true },
-    imGroupOpenDeliverModel: { robotCode: opts.robotCode },
+    imGroupOpenDeliverModel: {
+      robotCode: opts.robotCode,
+      ...(opts.atUserIds && Object.keys(opts.atUserIds).length > 0 ? { atUserIds: opts.atUserIds } : {}),
+    },
   } : {
     openSpaceId: `dtv1.card//IM_ROBOT.${opts.userId}`,
     imRobotOpenSpaceModel: { supportForward: true },
