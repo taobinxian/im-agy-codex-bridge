@@ -72,7 +72,7 @@ npm run setup
 1. Prepare bot credentials:
    - **Feishu / Lark**: Follow [Feishu Setup Guide](./skills/im-agy-codex-bridge/references/feishu-setup.md) to create two custom apps and batch-import permissions.
    - **Telegram**: Follow [Telegram Setup Guide](./skills/im-agy-codex-bridge/references/telegram-setup.md) to create two `@BotFather` bots, disable Privacy Mode (`/setprivacy -> Disable`), and optionally configure `TELEGRAM_PROXY_URL`.
-   - **DingTalk** has two Stream robots with optional streaming AI Cards.
+   - **DingTalk** supports one Stream robot shared by both agents or two robots with group relay. AI Cards are optional in either mode.
    - **Personal WeChat** pairs by QR code with `npm run weixin-login` or through the setup wizard.
    - **WeCom** uses the BotID and Secret of one or two Smart Bots in API Mode with Long Connection. [WeCom setup guide](./skills/im-agy-codex-bridge/references/wecom-setup.md)
 2. Run the setup wizard to select one or more channels, save `.env` at mode `0600`, and check credentials.
@@ -82,7 +82,7 @@ npm run setup
 3. Start the bridge (`npm start`):
    - For **Feishu**, keep it running while saving **Long Connection** + `im.message.receive_v1` in both apps, publish versions, then run `npm run create-group`.
    - For **Telegram**, add both bots to a group (or DM either bot) and start chatting immediately.
-   - For **DingTalk**, add both Stream robots to the group and send `@Antigravity /status`.
+   - For **DingTalk**, add the configured robot or robots to the group and mention one with `/status`. With one robot, plain messages go to its default agent. Use `/agy` or `/codex` in the task text to choose an agent. Secondary replies carry `[Antigravity]` or `[Codex]`, and automatic group relay is disabled.
    - For **WeChat** in single-bot mode, send a normal DM to work with Antigravity or use `/codex <task>` or `@Codex <task>` for Codex. Pair a second bot with `npm run weixin-login -- --bot codex` for two separate DMs.
    - For **WeCom**, DM a bot or add it to an internal group and send `@<bot name> /help`. With one bot, use `/agy <task>` or `/codex <task>` to select an agent.
 4. Set the allowlists for each enabled channel in `.env`. [Configuration reference](./skills/im-agy-codex-bridge/references/configuration.md)

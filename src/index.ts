@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadConfig } from './config.js';
-import { DingTalkBotClient } from './dingtalk/bot-client.js';
+import { createDingTalkAgentMessenger, DingTalkBotClient } from './dingtalk/bot-client.js';
 import { BotClient } from './feishu/bot-client.js';
 import { Orchestrator } from './orchestrator.js';
 import { StateStore } from './state.js';
@@ -112,23 +112,33 @@ async function main(): Promise<void> {
 
   if (shuttingDown) return;
   if (config.dingtalkEnabled && config.dingtalk) {
+    const { agyBot: agyConfig, codexBot: codexConfig, agyBotName, codexBotName,
+      singleBotMode, defaultBotId, cardContentKey } = config.dingtalk;
     const options = {
-      cardContentKey: config.dingtalk.cardContentKey,
+      cardContentKey,
       blockedPathPatterns: config.blockedPathPatterns,
       groupConversationIds: new Set<string>(),
     };
-    const agyBot = new DingTalkBotClient(config.dingtalk.agyBot, options);
-    const codexBot = new DingTalkBotClient(config.dingtalk.codexBot, options);
-    await Promise.all([agyBot.init(), codexBot.init()]);
+    const defaultConfig = agyConfig ?? codexConfig;
+    if (!defaultConfig) throw new Error('DingTalk has no configured bot.');
+    const transport = new DingTalkBotClient(defaultConfig, options);
+    const codexTransport = !singleBotMode && codexConfig ? new DingTalkBotClient(codexConfig, options) : undefined;
+    const agyBot = singleBotMode ? createDingTalkAgentMessenger(
+      transport, 'agy', agyBotName, defaultBotId === 'agy' ? undefined : '[Antigravity]',
+    ) : transport;
+    const codexBot = codexTransport ?? createDingTalkAgentMessenger(
+      transport, 'codex', codexBotName, defaultBotId === 'codex' ? undefined : '[Codex]',
+    );
+    const transports = codexTransport ? [transport, codexTransport] : [transport];
+    await Promise.all(transports.map((client) => client.init()));
     if (shuttingDown) return;
-    const orchestrator = new Orchestrator({ config, stateStore, agyBot, codexBot });
+    const orchestrator = new Orchestrator({
+      config, stateStore, agyBot, codexBot, singleBotMode, defaultBotId, disableRelay: singleBotMode,
+    });
     orchestrators.push(orchestrator);
-    stopHandlers.push(() => agyBot.stop(), () => codexBot.stop());
-    await Promise.all([
-      agyBot.start((msg) => orchestrator.handleIncomingMessage(msg)),
-      codexBot.start((msg) => orchestrator.handleIncomingMessage(msg)),
-    ]);
-    startupLogs.push(`[DingTalk] Stream 客户端已启动 (${agyBot.displayName}, ${codexBot.displayName})`);
+    stopHandlers.push(...transports.map((client) => () => client.stop()));
+    await Promise.all(transports.map((client) => client.start((msg) => orchestrator.handleIncomingMessage(msg))));
+    startupLogs.push(`[DingTalk] Stream 客户端已启动 (${singleBotMode ? 'single-bot' : 'dual-bot'})`);
   }
 
   if (shuttingDown) return;

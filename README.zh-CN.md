@@ -70,7 +70,7 @@ npm run setup
 1. 准备机器人凭证：
    - **飞书 / Lark**：按 [飞书应用配置指南](./skills/im-agy-codex-bridge/references/feishu-setup.md) 创建两个企业自建应用并批量导入权限。
    - **Telegram**：按 [Telegram 配置指南](./skills/im-agy-codex-bridge/references/telegram-setup.md) 通过 `@BotFather` 创建两个机器人、关闭 Privacy Mode（`/setprivacy -> Disable`），需要走代理时配置 `TELEGRAM_PROXY_URL`。
-   - **钉钉**：创建两个 Stream 机器人，可选配置流式 AI 卡片。
+   - **钉钉**：可用一个 Stream 机器人服务两个代理，也可用两个机器人启用群内接力。两种模式均可配置流式 AI 卡片。
    - **个人微信**：运行 `npm run weixin-login` 扫码配对，或在配置向导中配对。
    - **企业微信**：为一个或两个智能机器人启用 API 模式长连接，获取 BotID 与 Secret。[企业微信配置指南](./skills/im-agy-codex-bridge/references/wecom-setup.md)
 2. 运行交互式配置向导，可选择一个或多个渠道，保存 `0600` 权限的 `.env` 并检查凭证。
@@ -80,7 +80,7 @@ npm run setup
 3. 启动桥接进程（`npm start`）：
    - **飞书**：保持运行后再到后台保存「使用长连接接收事件」、添加 `im.message.receive_v1` 并发布版本，然后执行 `npm run create-group` 建群。
    - **Telegram**：将两个机器人拉进同一个群（或直接私聊）即可立即对话。
-   - **钉钉**：把两个机器人加入群聊，发送 `@Antigravity /status` 测试。
+   - **钉钉**：将已配置的机器人加入群聊，`@` 其中一个并发送 `/status`。单机器人模式下，普通消息由该机器人的默认代理处理，可在任务开头加 `/agy` 或 `/codex` 指定代理。另一个代理的回复带 `[Antigravity]` 或 `[Codex]` 前缀，群内自动接力关闭。
    - **个人微信**：单机器人下直接发送任务交给 Antigravity，通过 `/codex <任务>` 或 `@Codex <任务>` 调用 Codex。可选用 `npm run weixin-login -- --bot codex` 配对第二个机器人。
    - **企业微信**：私聊机器人，或添加到内部群后发送 `@<机器人名称> /help`。单机器人模式下用 `/agy <任务>` 或 `/codex <任务>` 选择代理。
 4. 在 `.env` 中设置相应渠道的访问白名单。详见[环境变量与安全参考](./skills/im-agy-codex-bridge/references/configuration.md)。

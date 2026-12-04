@@ -205,7 +205,7 @@ export class Orchestrator {
   private getPeerNames(botId: BotId): string[] {
     const bot = this.bots[botId];
     const botKey = botId === 'agy' ? 'agyBot' : 'codexBot';
-    const configuredName = this.channel === 'weixin' || this.channel === 'wecom'
+    const configuredName = this.channel === 'dingtalk' || this.channel === 'weixin' || this.channel === 'wecom'
       ? this.config[this.channel]?.[botId === 'agy' ? 'agyBotName' : 'codexBotName']
       : this.channel === 'feishu'
         ? this.config[botKey].name
@@ -346,9 +346,9 @@ export class Orchestrator {
     command: NonNullable<ReturnType<typeof parseSlashCommand>>,
   ): Promise<void> {
     // A WeCom reply must use the physical connection that received the callback.
-    const responder = this.channel === 'wecom'
-      ? this.bots[this.singleBotMode ? this.defaultBotId : msg.botId]
-      : this.bots.agy;
+    const responder = this.channel === 'wecom' && !this.singleBotMode
+      ? this.bots[msg.botId]
+      : this.bots[this.defaultBotId];
     const session = this.stateStore.getSession(sessionKey);
 
     switch (command.kind) {

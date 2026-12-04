@@ -9,7 +9,9 @@ import { DWClient, TOPIC_ROBOT } from 'dingtalk-stream';
 import type { BotMessenger, ChannelKind, IncomingMessage } from '../channels/types.js';
 import { loadConfig, type BotId, type WeixinBotConfig } from '../config.js';
 import { DingTalkTokenCache, sendSessionWebhookMarkdown } from '../dingtalk/api.js';
-import { DingTalkBotClient, normalizeDingTalkRobotMessage, type DingTalkRobotPayload } from '../dingtalk/bot-client.js';
+import {
+  createDingTalkAgentMessenger, DingTalkBotClient, normalizeDingTalkRobotMessage, type DingTalkRobotPayload,
+} from '../dingtalk/bot-client.js';
 import { formatPlainAtMentions, validateSendableFilePath } from '../mentions.js';
 import { Orchestrator } from '../orchestrator.js';
 import { buildAgyPrompt } from '../runners/agy-runner.js';
@@ -49,26 +51,65 @@ function configEnv(t: TestContext, overrides: Record<string, string> = {}) {
 const loadTestConfig = (requireChannel: 'any' | 'dingtalk' | 'weixin' = 'any') =>
   loadConfig({ envFile: '/nonexistent/.env', requireChannel });
 
-test('loadConfig accepts standalone DingTalk and rejects partial and duplicate credentials', (t) => {
+test('loadConfig accepts either DingTalk bot alone or both with distinct credentials', (t) => {
+  configEnv(t, {
+    DINGTALK_AGY_CLIENT_ID: 'app-agy', DINGTALK_AGY_CLIENT_SECRET: 'agy-test-secret',
+    DINGTALK_CODEX_CLIENT_ID: '', DINGTALK_CODEX_CLIENT_SECRET: '',
+    DINGTALK_AGY_BOT_NAME: '  Planner  ', DINGTALK_CODEX_BOT_NAME: '  Engineer  ',
+  });
+  const load = () => loadTestConfig('dingtalk');
+  const agyOnly = load();
+  assert.equal(agyOnly.dingtalkEnabled, true);
+  assert.equal(agyOnly.feishuEnabled, false);
+  assert.equal(agyOnly.telegramEnabled, false);
+  assert.equal(agyOnly.weixinEnabled, false);
+  assert.equal(agyOnly.dingtalk?.agyBot?.robotCode, 'app-agy');
+  assert.equal(agyOnly.dingtalk?.codexBot, undefined);
+  assert.equal(agyOnly.dingtalk?.cardContentKey, 'content');
+  assert.equal(agyOnly.dingtalk?.singleBotMode, true);
+  assert.equal(agyOnly.dingtalk?.defaultBotId, 'agy');
+  assert.equal(agyOnly.dingtalk?.agyBotName, 'Planner');
+  assert.equal(agyOnly.dingtalk?.codexBotName, 'Engineer');
+
+  process.env.DINGTALK_CODEX_CLIENT_ID = 'app-codex';
+  process.env.DINGTALK_CODEX_CLIENT_SECRET = 'codex-test-secret';
+  const dual = load().dingtalk;
+  assert.equal(dual?.singleBotMode, false);
+  assert.equal(dual?.defaultBotId, 'agy');
+  assert.equal(dual?.agyBot?.name, 'Planner');
+  assert.equal(dual?.codexBot?.name, 'Engineer');
+
+  process.env.DINGTALK_CODEX_CLIENT_ID = 'app-agy';
+  assert.throws(load, /DINGTALK_AGY_CLIENT_ID and DINGTALK_CODEX_CLIENT_ID must be distinct/);
+  process.env.DINGTALK_CODEX_CLIENT_ID = 'app-codex';
+  delete process.env.DINGTALK_AGY_CLIENT_ID;
+  delete process.env.DINGTALK_AGY_CLIENT_SECRET;
+  const codexOnly = load().dingtalk;
+  assert.equal(codexOnly?.agyBot, undefined);
+  assert.equal(codexOnly?.codexBot?.robotCode, 'app-codex');
+  assert.equal(codexOnly?.singleBotMode, true);
+  assert.equal(codexOnly?.defaultBotId, 'codex');
+  assert.equal(codexOnly?.agyBotName, 'Planner');
+});
+
+test('loadConfig disables DingTalk without credentials and rejects incomplete credential pairs', (t) => {
   configEnv(t, {
     DINGTALK_AGY_CLIENT_ID: '', DINGTALK_AGY_CLIENT_SECRET: '',
     DINGTALK_CODEX_CLIENT_ID: '', DINGTALK_CODEX_CLIENT_SECRET: '',
   });
-  process.env.DINGTALK_AGY_CLIENT_ID = 'app-agy';
+  assert.equal(loadConfig({ envFile: '/nonexistent/.env', requireBothApps: false }).dingtalk, undefined);
   const load = () => loadTestConfig('dingtalk');
-  assert.throws(load, /Incomplete DingTalk.*DINGTALK_CODEX_CLIENT_SECRET/);
-  process.env.DINGTALK_AGY_CLIENT_SECRET = 'agy-test-secret';
-  process.env.DINGTALK_CODEX_CLIENT_ID = 'app-agy';
-  process.env.DINGTALK_CODEX_CLIENT_SECRET = 'codex-test-secret';
-  assert.throws(load, /DINGTALK_AGY_CLIENT_ID and DINGTALK_CODEX_CLIENT_ID must be distinct/);
-  process.env.DINGTALK_CODEX_CLIENT_ID = 'app-codex';
-  const cfg = load();
-  assert.equal(cfg.dingtalkEnabled, true);
-  assert.equal(cfg.feishuEnabled, false);
-  assert.equal(cfg.telegramEnabled, false);
-  assert.equal(cfg.weixinEnabled, false);
-  assert.equal(cfg.dingtalk?.agyBot.robotCode, 'app-agy');
-  assert.equal(cfg.dingtalk?.cardContentKey, 'content');
+  assert.throws(load, /DINGTALK_AGY_CLIENT_ID.*or.*DINGTALK_CODEX_CLIENT_ID.*or both/);
+  for (const bot of ['AGY', 'CODEX']) {
+    const id = `DINGTALK_${bot}_CLIENT_ID`;
+    const secret = `DINGTALK_${bot}_CLIENT_SECRET`;
+    process.env[id] = 'app-test';
+    assert.throws(load, new RegExp(`Incomplete DingTalk.*missing ${secret}\\.`));
+    delete process.env[id];
+    process.env[secret] = 'test-secret';
+    assert.throws(load, new RegExp(`Incomplete DingTalk.*missing ${id}\\.`));
+    delete process.env[secret];
+  }
 });
 
 test('attachment validation blocks WeChat credentials, cursors and OpenClaw WeChat data', (t) => {
@@ -268,7 +309,8 @@ test('DingTalk delivers cards to group and DM and streams full Markdown through 
   stream.emit(dingDm);
   assert.equal(client.supportsCardEdit, true);
   const [groupId] = await client.sendMarkdownCard('group-id', 'progress');
-  const [dmId] = await client.sendMarkdownCard('dm-id', 'progress');
+  const codexBot = createDingTalkAgentMessenger(client, 'codex', 'Codex', '[Codex]');
+  const [dmId] = await codexBot.sendText('dm-id', 'progress');
   assert.match(groupId, /^[0-9a-f-]{36}$/);
   assert.notEqual(groupId, dmId);
   assert.equal(calls[1].url.pathname, '/v1.0/card/instances/createAndDeliver');
@@ -280,7 +322,7 @@ test('DingTalk delivers cards to group and DM and streams full Markdown through 
   });
   assert.deepEqual(calls[2].body, {
     cardTemplateId: 'template', outTrackId: dmId, callbackType: 'STREAM',
-    cardData: { cardParamMap: { markdown: 'progress', flowStatus: '2' } },
+    cardData: { cardParamMap: { markdown: '[Codex]\n\nprogress', flowStatus: '2' } },
     openSpaceId: 'dtv1.card//IM_ROBOT.union-id', imRobotOpenSpaceModel: { supportForward: true },
     imRobotOpenDeliverModel: { spaceType: 'IM_ROBOT', robotCode: 'agy-robot' },
   });
@@ -630,8 +672,8 @@ test('DingTalk relays group work locally using the peer bot robot code and keeps
   ));
   const agyStream = fakeDingStream(t);
   const codexStream = fakeDingStream(t);
-  const agyBot = new DingTalkBotClient(config.dingtalk!.agyBot, { ...agyStream, groupConversationIds, fetchImpl });
-  const codexBot = new DingTalkBotClient(config.dingtalk!.codexBot, { ...codexStream, groupConversationIds, fetchImpl });
+  const agyBot = new DingTalkBotClient(config.dingtalk!.agyBot!, { ...agyStream, groupConversationIds, fetchImpl });
+  const codexBot = new DingTalkBotClient(config.dingtalk!.codexBot!, { ...codexStream, groupConversationIds, fetchImpl });
   t.after(() => { agyBot.stop(); codexBot.stop(); });
 
   const runs: string[] = [];
@@ -668,6 +710,88 @@ test('DingTalk relays group work locally using the peer bot robot code and keeps
   assert.equal(orchestrator.getSessionKey({ channel: 'feishu', chatId: 'group-id' }), 'group-id');
   assert.deepEqual(stateStore.getSession('wx:group-id').recentMessages, []);
 });
+
+for (const physicalBot of ['agy', 'codex'] as const) {
+  test(`Single-bot DingTalk (${physicalBot} only) routes both agents without group relay`, async (t) => {
+    const prefix = `DINGTALK_${physicalBot.toUpperCase()}`;
+    const dir = configEnv(t, {
+      [`${prefix}_CLIENT_ID`]: 'single-client', [`${prefix}_CLIENT_SECRET`]: 'synthetic',
+      [`${prefix}_CARD_TEMPLATE_ID`]: 'single-template',
+      DINGTALK_AGY_BOT_NAME: 'Planner', DINGTALK_CODEX_BOT_NAME: 'Build Engineer',
+    });
+    const config = loadTestConfig('dingtalk');
+    const { agyBot: agyConfig, codexBot: codexConfig, singleBotMode, defaultBotId, agyBotName, codexBotName } = config.dingtalk!;
+    const stream = fakeDingStream(t);
+    const { calls, fetchImpl } = mockFetch(({ url }) => (
+      url.pathname.endsWith('/accessToken') ? dingToken() : json({ success: true })
+    ));
+    const transport = new DingTalkBotClient((agyConfig ?? codexConfig)!, { ...stream, fetchImpl });
+    t.after(() => transport.stop());
+    const agyBot = createDingTalkAgentMessenger(transport, 'agy', agyBotName, defaultBotId === 'agy' ? undefined : '[Antigravity]');
+    const codexBot = createDingTalkAgentMessenger(transport, 'codex', codexBotName, defaultBotId === 'codex' ? undefined : '[Codex]');
+    const stateStore = new StateStore(path.join(dir, 'bridge.json'), dir);
+    const runs: string[] = [];
+    const orchestrator = new Orchestrator({
+      config, stateStore, agyBot, codexBot, singleBotMode, defaultBotId, disableRelay: true,
+      agyRunner: { async run(input) {
+        runs.push(`agy:${input.prompt}`);
+        assert.equal(input.disableRelay, true);
+        assert.match(buildAgyPrompt(input, config), /你的身份: Planner/);
+        return { replyText: '@Codex implement this' };
+      } },
+      codexRunner: {
+        async run(input) {
+          runs.push(`codex:${input.prompt}`);
+          assert.equal(input.disableRelay, true);
+          assert.match(buildCodexPrompt(input, config), /你的身份: Build Engineer/);
+          return { replyText: '@Antigravity review this', sessionName: 'dt-single' };
+        },
+        async closeSession() {},
+      },
+    });
+    await transport.init();
+    await transport.start((msg) => orchestrator.handleIncomingMessage(msg));
+
+    const turns = [
+      ['default task', physicalBot, 'default task'],
+      ['/codex build', 'codex', 'build'],
+      ['/agy plan', 'agy', 'plan'],
+      ['@Codex test', 'codex', 'test'],
+      ['@Antigravity review', 'agy', 'review'],
+      ['@Build Engineer inspect', 'codex', 'inspect'],
+      ['@Planner summarize', 'agy', 'summarize'],
+    ] as const;
+    for (const [i, [text, agent]] of turns.entries()) {
+      const raw = i === 0 ? dingDm : dingGroup;
+      const content = i === 0 ? text : `@${transport.displayName} ${text}`;
+      const start = calls.length;
+      stream.emit({ ...raw, msgId: `single-${i}`, text: { content } });
+      await eventually(() => stateStore.getSession(`dt:${raw.conversationId}`).recentMessages
+        .filter((message) => message.senderRole !== 'user').length === (i === 0 ? 1 : i));
+
+      const replyPrefix = agent === physicalBot ? '' : agent === 'agy' ? '[Antigravity]\n\n' : '[Codex]\n\n';
+      const reply = agent === 'agy' ? '@Build Engineer implement this' : '@Planner review this';
+      assert.deepEqual(runs, turns.slice(0, i + 1).map(([, id, task]) => `${id}:${task}`));
+      const [progress, final] = calls.slice(start);
+      assert.equal(calls.length - start, 2);
+      assert.equal(progress.url.pathname, '/v1.0/card/instances/createAndDeliver');
+      const card = progress.body as { outTrackId: string; cardData: { cardParamMap: { content: string } } };
+      assert.ok(card.cardData.cardParamMap.content.startsWith(`${replyPrefix}⏳`));
+      assert.equal(final.url.pathname, '/v1.0/card/streaming');
+      const update = final.body as { outTrackId: string; content: string; isFinalize: boolean };
+      assert.equal(update.outTrackId, card.outTrackId);
+      assert.equal(update.isFinalize, true);
+      assert.ok(update.content.startsWith(`${replyPrefix}${reply}\n\n`), update.content);
+    }
+    stream.emit({ ...dingDm, msgId: 'single-status', text: { content: '/status' } });
+    await eventually(() => calls.length === 2 * turns.length + 2);
+    const statusCard = calls.at(-1)!.body as { cardData: { cardParamMap: { content: string } } };
+    const status = statusCard.cardData.cardParamMap.content;
+    assert.match(status, /工作目录/);
+    assert.doesNotMatch(status, /\[(Antigravity|Codex)\]/);
+    assert.equal(stream.ack.mock.callCount(), turns.length + 1);
+  });
+}
 
 function recordingMessenger(id: BotId, channel: ChannelKind, suppressInitialProgressMessage = true) {
   const sent: string[] = [];

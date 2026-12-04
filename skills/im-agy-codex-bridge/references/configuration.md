@@ -15,9 +15,9 @@
 | `TELEGRAM_ALLOWED_USER_IDS` | Empty (all humans) | Comma-separated Telegram numeric `user_id`s |
 | `TELEGRAM_PROXY_URL` | `HTTPS_PROXY` / empty | HTTP/HTTPS proxy URL for `api.telegram.org` (e.g. `http://127.0.0.1:1082`) |
 | `TELEGRAM_API_BASE_URL` | `https://api.telegram.org` | Optional Telegram Bot API base URL override |
-| `DINGTALK_AGY_CLIENT_ID` / `DINGTALK_AGY_CLIENT_SECRET` | Empty | Antigravity DingTalk Stream app credentials. Both apps must be fully configured to enable DingTalk. |
-| `DINGTALK_CODEX_CLIENT_ID` / `DINGTALK_CODEX_CLIENT_SECRET` | Empty | Credentials for a distinct Codex DingTalk Stream app |
-| `DINGTALK_AGY_BOT_NAME` / `DINGTALK_CODEX_BOT_NAME` | `Antigravity` / `Codex` | Names used in messages and relay |
+| `DINGTALK_AGY_CLIENT_ID` / `DINGTALK_AGY_CLIENT_SECRET` | Empty | Antigravity DingTalk Stream app credentials. Either complete credential pair enables single-bot mode with that agent as the default. |
+| `DINGTALK_CODEX_CLIENT_ID` / `DINGTALK_CODEX_CLIENT_SECRET` | Empty | Codex DingTalk Stream app credentials. Configure both pairs with distinct Client IDs for dual-bot mode and group relay. |
+| `DINGTALK_AGY_BOT_NAME` / `DINGTALK_CODEX_BOT_NAME` | `Antigravity` / `Codex` | Display names and mention aliases for both agents in either mode |
 | `DINGTALK_AGY_ROBOT_CODE` / `DINGTALK_CODEX_ROBOT_CODE` | Client IDs | Robot codes used for OpenAPI sending |
 | `DINGTALK_AGY_CARD_TEMPLATE_ID` / `DINGTALK_CODEX_CARD_TEMPLATE_ID` | Empty | Optional streaming AI Card template IDs |
 | `DINGTALK_CARD_CONTENT_KEY` | `content` | Card template Markdown variable |

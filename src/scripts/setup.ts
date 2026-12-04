@@ -183,12 +183,13 @@ async function runSetupWizard(): Promise<void> {
     const hasTgExisting = Boolean(
       existing.get('TELEGRAM_AGY_BOT_TOKEN') && existing.get('TELEGRAM_CODEX_BOT_TOKEN'),
     );
-    const hasDingTalkExisting = Boolean(existing.get('DINGTALK_AGY_CLIENT_ID') && existing.get('DINGTALK_CODEX_CLIENT_ID'));
+    const hasDingTalkAgy = Boolean(existing.get('DINGTALK_AGY_CLIENT_ID'));
+    const hasDingTalkCodex = Boolean(existing.get('DINGTALK_CODEX_CLIENT_ID'));
     const hasWeixinExisting = existing.get('WEIXIN_ENABLED') === 'true' || Boolean(existing.get('WEIXIN_BOT_TOKEN'));
     const hasWeComAgy = Boolean(existing.get('WECOM_AGY_BOT_ID'));
     const hasWeComCodex = Boolean(existing.get('WECOM_CODEX_BOT_ID'));
     const defaultChannelChoice = [
-      hasFeishuExisting && '1', hasTgExisting && '2', hasDingTalkExisting && '3', hasWeixinExisting && '4',
+      hasFeishuExisting && '1', hasTgExisting && '2', (hasDingTalkAgy || hasDingTalkCodex) && '3', hasWeixinExisting && '4',
       (hasWeComAgy || hasWeComCodex) && '5',
     ].filter(Boolean).join(',') || '1';
 
@@ -325,11 +326,21 @@ async function runSetupWizard(): Promise<void> {
 
     if (enableDingTalk) {
       console.log('\n--- DingTalk Stream Configuration ---');
-      for (const [id, name] of [['AGY', 'Antigravity'], ['CODEX', 'Codex']]) {
-        const prefix = `DINGTALK_${id}`;
+      const mode = (await ask(
+        'DingTalk bots to configure (agy | codex | both)',
+        hasDingTalkCodex ? (hasDingTalkAgy ? 'both' : 'codex') : 'agy',
+      )).toLowerCase();
+      if (!['agy', 'codex', 'both'].includes(mode)) throw new Error('Choose agy, codex, or both for DingTalk.');
+      for (const [id, name] of [['agy', 'Antigravity'], ['codex', 'Codex']]) {
+        const prefix = `DINGTALK_${id.toUpperCase()}`;
+        if (mode !== id && mode !== 'both') {
+          updates[`${prefix}_CLIENT_ID`] = '';
+          updates[`${prefix}_CLIENT_SECRET`] = '';
+          continue;
+        }
         const clientId = await ask(`${name} DingTalk Client ID`, existing.get(`${prefix}_CLIENT_ID`) || '', { required: true });
-        if (id === 'CODEX' && clientId === updates.DINGTALK_AGY_CLIENT_ID) {
-          throw new Error('DingTalk requires two distinct Client IDs.');
+        if (id === 'codex' && clientId === updates.DINGTALK_AGY_CLIENT_ID) {
+          throw new Error('DingTalk requires distinct Client IDs when both bots are configured.');
         }
         updates[`${prefix}_CLIENT_ID`] = clientId;
         updates[`${prefix}_CLIENT_SECRET`] = await ask(
@@ -518,9 +529,13 @@ async function runSetupWizard(): Promise<void> {
 
     if (enableDingTalk || enableWeixin || enableWeCom) {
       const config = loadConfig({ envFile: envPath });
-      if (enableDingTalk && config.dingtalk) {
-        console.log('\nVerifying DingTalk bot credentials...');
-        await Promise.all([config.dingtalk.agyBot, config.dingtalk.codexBot].map((bot) => new DingTalkBotClient(bot).init()));
+      if (enableDingTalk) {
+        if (!config.dingtalk) throw new Error('No DingTalk credentials were loaded.');
+        const { agyBot, codexBot, singleBotMode } = config.dingtalk;
+        console.log(`\nVerifying DingTalk bot credentials (${singleBotMode ? 'single-bot' : 'dual-bot'})...`);
+        for (const bot of [agyBot, codexBot]) {
+          if (bot) await new DingTalkBotClient(bot).init();
+        }
         console.log('DingTalk bot credentials verified.');
       }
       if (enableWeixin) {

@@ -44,8 +44,12 @@ export interface DingTalkBotAppConfig {
 }
 
 export interface DingTalkConfig {
-  agyBot: DingTalkBotAppConfig;
-  codexBot: DingTalkBotAppConfig;
+  agyBot?: DingTalkBotAppConfig;
+  codexBot?: DingTalkBotAppConfig;
+  singleBotMode: boolean;
+  defaultBotId: BotId;
+  agyBotName: string;
+  codexBotName: string;
   cardContentKey: string;
   allowedChatIds: Set<string>;
   allowedUserIds: Set<string>;
@@ -208,34 +212,35 @@ function parseBoolean(value: string | undefined, fallback: boolean): boolean {
 }
 
 function loadDingTalkConfig(): DingTalkConfig | undefined {
-  const missing: string[] = [];
-  const readBot = (id: BotId, defaultName: string): DingTalkBotAppConfig => {
+  const agyBotName = process.env.DINGTALK_AGY_BOT_NAME?.trim() || 'Antigravity';
+  const codexBotName = process.env.DINGTALK_CODEX_BOT_NAME?.trim() || 'Codex';
+  const readBot = (id: BotId, name: string): DingTalkBotAppConfig | undefined => {
     const prefix = `DINGTALK_${id.toUpperCase()}`;
-    const clientId = process.env[`${prefix}_CLIENT_ID`]?.trim() || '';
-    const clientSecret = process.env[`${prefix}_CLIENT_SECRET`]?.trim() || '';
-    if (!clientId) missing.push(`${prefix}_CLIENT_ID`);
-    if (!clientSecret) missing.push(`${prefix}_CLIENT_SECRET`);
+    const clientId = process.env[`${prefix}_CLIENT_ID`]?.trim();
+    const clientSecret = process.env[`${prefix}_CLIENT_SECRET`]?.trim();
+    if (!clientId && !clientSecret) return undefined;
+    if (!clientId || !clientSecret) {
+      throw new Error(`Incomplete DingTalk configuration in .env: missing ${prefix}_${clientId ? 'CLIENT_SECRET' : 'CLIENT_ID'}.`);
+    }
     return {
       id,
-      name: process.env[`${prefix}_BOT_NAME`]?.trim() || defaultName,
+      name,
       clientId,
       clientSecret,
       robotCode: process.env[`${prefix}_ROBOT_CODE`]?.trim() || clientId,
       cardTemplateId: process.env[`${prefix}_CARD_TEMPLATE_ID`]?.trim() || undefined,
     };
   };
-  const agyBot = readBot('agy', 'Antigravity');
-  const codexBot = readBot('codex', 'Codex');
-  if (missing.length === 4) return undefined;
-  if (missing.length) {
-    throw new Error(`Incomplete DingTalk configuration in .env: missing ${missing.join(', ')}.`);
-  }
-  if (agyBot.clientId === codexBot.clientId) {
+  const agyBot = readBot('agy', agyBotName);
+  const codexBot = readBot('codex', codexBotName);
+  if (!agyBot && !codexBot) return undefined;
+  if (agyBot && codexBot && agyBot.clientId === codexBot.clientId) {
     throw new Error('DINGTALK_AGY_CLIENT_ID and DINGTALK_CODEX_CLIENT_ID must be distinct DingTalk apps.');
   }
   return {
-    agyBot,
-    codexBot,
+    agyBot, codexBot, agyBotName, codexBotName,
+    singleBotMode: !agyBot || !codexBot,
+    defaultBotId: agyBot ? 'agy' : 'codex',
     cardContentKey: process.env.DINGTALK_CARD_CONTENT_KEY?.trim() || 'content',
     allowedChatIds: parseCsvSet(process.env.DINGTALK_ALLOWED_CHAT_IDS),
     allowedUserIds: parseCsvSet(process.env.DINGTALK_ALLOWED_USER_IDS),
@@ -415,7 +420,7 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
         );
       }
       if (reqChannel === 'dingtalk' && !dingtalk) {
-        throw new Error('Missing required DingTalk credentials. Set both DINGTALK_AGY_CLIENT_ID/SECRET and DINGTALK_CODEX_CLIENT_ID/SECRET.');
+        throw new Error('Missing required DingTalk credentials. Set DINGTALK_AGY_CLIENT_ID and DINGTALK_AGY_CLIENT_SECRET, or DINGTALK_CODEX_CLIENT_ID and DINGTALK_CODEX_CLIENT_SECRET, or both pairs in .env.');
       }
       if (reqChannel === 'weixin' && !weixin) {
         throw new Error('WeChat is not configured or is disabled. Run "npm run weixin-login" and enable WeChat.');

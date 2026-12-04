@@ -73,8 +73,8 @@ interface ChatMeta {
   robotCode: string;
 }
 
-function renderMarkdown(markdown: string, opts?: MarkdownCardOptions): string {
-  return [opts?.title ? `**${opts.title}**` : undefined, markdown.trim(), opts?.footer].filter(Boolean).join('\n\n');
+function renderMarkdown(markdown: string, opts?: MarkdownCardOptions, prefix?: string): string {
+  return [opts?.title && `**${opts.title}**`, prefix, markdown.trim(), opts?.footer].filter(Boolean).join('\n\n');
 }
 
 export class DingTalkBotClient implements BotMessenger {
@@ -192,11 +192,13 @@ export class DingTalkBotClient implements BotMessenger {
     return this.sendMarkdownCard(chatId, text);
   }
 
-  async sendMarkdownCard(chatId: string, markdown: string, opts?: SendMarkdownCardOptions): Promise<string[]> {
+  async sendMarkdownCard(
+    chatId: string, markdown: string, opts?: SendMarkdownCardOptions, prefix?: string,
+  ): Promise<string[]> {
     const meta = this.getChatMeta(chatId);
     if (!meta) throw new Error('DingTalk chat context is unavailable');
     const title = opts?.title || this.displayName;
-    const content = renderMarkdown(markdown, opts);
+    const content = renderMarkdown(markdown, opts, prefix);
     if (!content) return [];
 
     if (this.botConfig.cardTemplateId) {
@@ -234,14 +236,16 @@ export class DingTalkBotClient implements BotMessenger {
     return sent;
   }
 
-  async updateMarkdownCard(messageId: string, markdown: string, opts?: MarkdownCardOptions): Promise<boolean> {
+  async updateMarkdownCard(
+    messageId: string, markdown: string, opts?: MarkdownCardOptions, prefix?: string,
+  ): Promise<boolean> {
     if (!this.activeCards.has(messageId)) return false;
     const isFinalize = ['blue', 'green', 'red', 'orange'].some((template) => opts?.template === template);
     try {
       await streamAiCard(await this.tokens.getAccessToken(), {
         outTrackId: messageId,
         key: this.cardContentKey,
-        content: renderMarkdown(markdown, opts),
+        content: renderMarkdown(markdown, opts, prefix),
         isFinalize,
         isError: opts?.template === 'red',
       }, this.fetchImpl);
@@ -274,4 +278,25 @@ export class DingTalkBotClient implements BotMessenger {
 
   async addReaction(_messageId: string, _emojiType?: string): Promise<undefined> { return undefined; }
   async removeReaction(_messageId: string, _reactionId: string | undefined): Promise<void> {}
+}
+
+export function createDingTalkAgentMessenger(
+  transport: DingTalkBotClient, id: BotId, displayName: string, replyPrefix?: string,
+): BotMessenger {
+  return {
+    id,
+    displayName,
+    channel: transport.channel,
+    maxChunkChars: transport.maxChunkChars,
+    get supportsCardEdit() { return transport.supportsCardEdit; },
+    formatAtMentions: transport.formatAtMentions.bind(transport),
+    sendText: (chatId, text, replyToMessageId) =>
+      transport.sendMarkdownCard(chatId, text, { replyToMessageId }, replyPrefix),
+    sendMarkdownCard: (chatId, markdown, opts) => transport.sendMarkdownCard(chatId, markdown, opts, replyPrefix),
+    updateMarkdownCard: (messageId, markdown, opts) =>
+      transport.updateMarkdownCard(messageId, markdown, opts, replyPrefix),
+    sendLocalFile: transport.sendLocalFile.bind(transport),
+    addReaction: transport.addReaction.bind(transport),
+    removeReaction: transport.removeReaction.bind(transport),
+  };
 }

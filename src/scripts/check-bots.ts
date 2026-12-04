@@ -58,8 +58,10 @@ async function main(): Promise<void> {
   }
 
   if (config.dingtalkEnabled && config.dingtalk) {
-    console.log('\nChecking DingTalk bot credentials...');
-    for (const bot of [config.dingtalk.agyBot, config.dingtalk.codexBot]) {
+    const { agyBot, codexBot, singleBotMode } = config.dingtalk;
+    console.log(`\nChecking DingTalk bot credentials (${singleBotMode ? 'single-bot' : 'dual-bot'})...`);
+    for (const bot of [agyBot, codexBot]) {
+      if (!bot) continue;
       const info = await new DingTalkBotClient(bot).init();
       console.log(`- ${info.displayName}: clientId=${info.clientId}`);
     }

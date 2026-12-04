@@ -172,7 +172,7 @@ function summarizeToolCall(toolName: string, params?: Record<string, unknown>): 
 export function buildAgyPrompt(input: AgyRunInput, config: AppConfig): string {
   const channel = input.channel ?? 'feishu';
   const channelLabel = { telegram: 'Telegram', feishu: '飞书', dingtalk: '钉钉', weixin: '微信', wecom: '企业微信' }[channel];
-  const agentNames = channel === 'weixin' || channel === 'wecom'
+  const agentNames = channel === 'dingtalk' || channel === 'weixin' || channel === 'wecom'
     ? [config[channel]?.agyBotName, config[channel]?.codexBotName]
     : channel === 'feishu' ? [config.agyBot.name, config.codexBot.name]
     : [config[channel]?.agyBot.name, config[channel]?.codexBot.name];
