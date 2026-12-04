@@ -1503,12 +1503,12 @@ test('AppendOnlyProgressLog maintains strict prefix monotonicity across friendly
   const firstTool = assertAdvanced({
     style: 'friendly', toolEvents: ['read_file (/tmp/a.md)'], partialText: '', elapsedSec: 3, nowMs: startedAt + 3_000,
   }, true);
-  assert.match(firstTool, /\*\*实时进展\*\*\n- 🔄 正在查阅相关资料（3秒）$/);
+  assert.match(firstTool, /\*\*执行进展\*\*\n\n🔄 正在查阅相关资料 · 3秒$/);
   assertAdvanced({
     style: 'friendly', toolEvents: ['read_file (/tmp/b.md)'], partialText: '', elapsedSec: 8, nowMs: startedAt + 8_000,
   }, false);
 
-  // Plan arrival and step progression strictly append without rewriting earlier lines.
+  // Plan arrival and step progression render clean numbered plans without collapsing into slashes or bullets.
   const withPlan = assertAdvanced({
     style: 'friendly',
     steps: [{ title: '核对错题', status: 'in_progress' }, { title: '导出PDF', status: 'pending' }],
@@ -1517,7 +1517,7 @@ test('AppendOnlyProgressLog maintains strict prefix monotonicity across friendly
     elapsedSec: 12,
     nowMs: startedAt + 12_000,
   }, true);
-  assert.match(withPlan, /- 📋 已规划 2 个步骤：1\.核对错题 \/ 2\.导出PDF（12秒）\n- 🔄 \*\*核对错题\*\*（12秒）$/);
+  assert.match(withPlan, /\*\*任务计划\*\*\n1\. 核对错题\n2\. 导出PDF\n\n🔄 \*\*核对错题\*\* · 12秒$/);
 
   const withDoneAndFocus = assertAdvanced({
     style: 'friendly',
@@ -1528,9 +1528,9 @@ test('AppendOnlyProgressLog maintains strict prefix monotonicity across friendly
     elapsedSec: 45,
     nowMs: startedAt + 45_000,
   }, true);
-  assert.match(withDoneAndFocus, /- ✅ 核对错题（45秒）\n- 🔄 \*\*正在导出四份打印版PDF\*\*（45秒）$/);
+  assert.match(withDoneAndFocus, /✅ 已完成：核对错题 · 45秒\n\n🔄 \*\*正在导出四份打印版PDF\*\* · 45秒$/);
 
-  // Different tool category during the same focus emits a sub-action bullet; same category repeats do not.
+  // Different tool category during the same focus emits a sub-action entry; same category repeats do not.
   const withSubAction = assertAdvanced({
     style: 'friendly',
     focus: '正在导出四份打印版PDF',
@@ -1540,7 +1540,7 @@ test('AppendOnlyProgressLog maintains strict prefix monotonicity across friendly
     elapsedSec: 60,
     nowMs: startedAt + 60_000,
   }, true);
-  assert.match(withSubAction, /- ▸ 正在连接服务器并处理部署配置（1分钟）$/);
+  assert.match(withSubAction, /↳ 正在连接服务器并处理部署配置 · 1分钟$/);
   assertAdvanced({
     style: 'friendly',
     focus: '正在导出四份打印版PDF',
@@ -1561,7 +1561,10 @@ test('AppendOnlyProgressLog maintains strict prefix monotonicity across friendly
     elapsedSec: 95,
     nowMs: startedAt + 95_000,
   }, true);
-  assert.match(withDraftAnd90s, /- ✅ 导出PDF（1分35秒）\n- ▸ 正在生成文档与页面（1分35秒）\n- ✍️ 正在整理最终回复\.\.\.（1分35秒）\n- 💡 任务较复杂/);
+  assert.match(
+    withDraftAnd90s,
+    /✅ 已完成：导出PDF · 1分35秒\n\n↳ 正在生成文档与页面 · 1分35秒\n\n✍️ 正在整理最终回复\.\.\. · 1分35秒\n\n> 💡 任务较复杂/,
+  );
 
   // Short quiet heartbeat emits nothing (<30s); >=30s quiet heartbeat emits once with active focus.
   assertAdvanced({
@@ -1582,11 +1585,12 @@ test('AppendOnlyProgressLog maintains strict prefix monotonicity across friendly
     elapsedSec: 126,
     nowMs: startedAt + 126_000,
   }, true);
-  assert.match(keepAlive, /- ⏳ 仍在推进「正在导出四份打印版PDF」（已用时 2分6秒）$/);
+  assert.match(keepAlive, /⏱️ 仍在推进「正在导出四份打印版PDF」· 已用时 2分6秒$/);
+  assert.doesNotMatch(keepAlive, /^- /m);
 
   const capped = log.appendCapNotice(225);
   assert.ok(capped.startsWith(prev));
-  assert.match(capped, /已完成将直接更新最终结果|完成后将直接更新最终结果/);
+  assert.match(capped, /> ⏱️ 任务仍在后台处理中，完成后将直接更新最终结果 · 已用时 3分45秒$/);
   assert.equal(log.appendCapNotice(230), capped);
 
   // Technical mode also strictly appends raw tool events without overwriting history.
@@ -1597,5 +1601,5 @@ test('AppendOnlyProgressLog maintains strict prefix monotonicity across friendly
   });
   assert.equal(techStep.changed, true);
   assert.ok(techStep.text.startsWith(techInit));
-  assert.match(techStep.text, /\*\*实时进展\*\*\n- 🔧 `run_command \(npm test\)`（5秒）$/);
+  assert.match(techStep.text, /\*\*执行进展\*\*\n\n🔧 `run_command \(npm test\)` · 5秒$/);
 });

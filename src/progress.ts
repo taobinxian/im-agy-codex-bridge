@@ -95,7 +95,7 @@ export function renderFriendlyProgressBody(opts: {
   return parts.join('\n\n');
 }
 
-export const APPEND_ONLY_INITIAL_PROGRESS = '⏳ 已收到，正在处理中（发送 `/stop` 可随时取消）';
+export const APPEND_ONLY_INITIAL_PROGRESS = '> 🤖 **已收到任务，正在处理中** · 发送 `/stop` 可随时取消';
 export const APPEND_ONLY_KEEPALIVE_MS = 30_000;
 
 export interface AppendOnlyProgressInput {
@@ -109,12 +109,10 @@ export interface AppendOnlyProgressInput {
   nowMs: number;
 }
 
-const STEP_STATUS_ICONS: Record<ProgressStep['status'], string> = {
-  done: '✅',
-  in_progress: '🔄',
-  pending: '⬜',
-  skipped: '⏭️',
-  failed: '⚠️',
+const STEP_DONE_PREFIXES: Partial<Record<ProgressStep['status'], string>> = {
+  done: '✅ 已完成：',
+  failed: '⚠️ 遇到问题：',
+  skipped: '⏭️ 已跳过：',
 };
 
 /**
@@ -157,14 +155,14 @@ export class AppendOnlyProgressLog {
     return this.text;
   }
 
-  private appendBullet(line: string): void {
+  private appendEntry(line: string): void {
     const cleanLine = line.trim();
     if (!cleanLine) return;
     if (!this.progressHeaderShown) {
-      this.text += '\n\n**实时进展**';
+      this.text += '\n\n**执行进展**';
       this.progressHeaderShown = true;
     }
-    this.text += `\n${cleanLine}`;
+    this.text += `\n\n${cleanLine}`;
   }
 
   advance(opts: AppendOnlyProgressInput): { changed: boolean; text: string } {
@@ -173,21 +171,17 @@ export class AppendOnlyProgressLog {
 
     if (!this.planShown && opts.steps && opts.steps.length > 0) {
       this.planShown = true;
-      if (!this.progressHeaderShown) {
-        const list = opts.steps.map((step, idx) => `${idx + 1}. ${step.title.trim()}`).join('\n');
-        this.text += `\n\n**计划步骤**\n${list}`;
-      } else {
-        const inline = opts.steps.map((step, idx) => `${idx + 1}.${step.title.trim()}`).join(' / ');
-        this.appendBullet(`- 📋 已规划 ${opts.steps.length} 个步骤：${inline}（${duration}）`);
-      }
+      const list = opts.steps.map((step, idx) => `${idx + 1}. ${step.title.trim()}`).join('\n');
+      this.text += `\n\n**任务计划**\n${list}`;
     }
 
     for (const step of opts.steps ?? []) {
-      if (step.status !== 'done' && step.status !== 'failed' && step.status !== 'skipped') continue;
+      const prefix = STEP_DONE_PREFIXES[step.status];
+      if (!prefix) continue;
       const title = step.title.trim();
       if (!title || this.reportedStepStates.get(title) === step.status) continue;
       this.reportedStepStates.set(title, step.status);
-      this.appendBullet(`- ${STEP_STATUS_ICONS[step.status]} ${title}（${duration}）`);
+      this.appendEntry(`${prefix}${title} · ${duration}`);
     }
 
     const activeStep = opts.steps?.find((step) => step.status === 'in_progress')?.title.trim() || '';
@@ -197,22 +191,22 @@ export class AppendOnlyProgressLog {
     if (opts.style === 'technical') {
       if (focusHeadline && focusHeadline !== this.lastActiveLabel) {
         this.lastActiveLabel = focusHeadline;
-        this.appendBullet(`- 🔄 ${focusHeadline}（${duration}）`);
+        this.appendEntry(`🔄 **${focusHeadline}** · ${duration}`);
       }
       if (latestTool && latestTool !== this.lastToolEvent) {
         this.lastToolEvent = latestTool;
-        this.appendBullet(`- 🔧 \`${latestTool}\`（${duration}）`);
+        this.appendEntry(`🔧 \`${latestTool}\` · ${duration}`);
       }
     } else if (focusHeadline) {
       if (focusHeadline !== this.lastActiveLabel) {
         this.lastActiveLabel = focusHeadline;
         this.lastToolAction = latestTool ? describeFriendlyAction(latestTool) : '';
-        this.appendBullet(`- 🔄 **${focusHeadline}**（${duration}）`);
+        this.appendEntry(`🔄 **${focusHeadline}** · ${duration}`);
       } else if (latestTool) {
         const action = describeFriendlyAction(latestTool);
         if (action && action !== this.lastToolAction) {
           this.lastToolAction = action;
-          this.appendBullet(`- ▸ ${action}（${duration}）`);
+          this.appendEntry(`↳ ${action} · ${duration}`);
         }
       }
     } else if (latestTool) {
@@ -220,7 +214,7 @@ export class AppendOnlyProgressLog {
       if (action && action !== this.lastToolAction) {
         this.lastToolAction = action;
         this.lastActiveLabel = action;
-        this.appendBullet(`- 🔄 ${action}（${duration}）`);
+        this.appendEntry(`🔄 ${action} · ${duration}`);
       }
     }
 
@@ -229,19 +223,19 @@ export class AppendOnlyProgressLog {
     );
     if (!this.writingNoted && opts.partialText.trim() && !hasUnfinishedSteps) {
       this.writingNoted = true;
-      this.appendBullet(`- ✍️ 正在整理最终回复...（${duration}）`);
+      this.appendEntry(`✍️ 正在整理最终回复... · ${duration}`);
     }
 
     if (!this.reassured && opts.elapsedSec >= 90) {
       this.reassured = true;
-      this.appendBullet(`- 💡 任务较复杂，正在后台持续处理中，做好后会直接发消息通知你，可以先忙别的。（${duration}）`);
+      this.appendEntry('> 💡 任务较复杂，正在后台持续处理中，完成后会自动发消息通知你，可以先忙别的。');
     }
 
     if (this.text === before && opts.nowMs - this.lastAppendAt >= APPEND_ONLY_KEEPALIVE_MS) {
-      this.appendBullet(
+      this.appendEntry(
         focusHeadline
-          ? `- ⏳ 仍在推进「${focusHeadline}」（已用时 ${duration}）`
-          : `- ⏳ 仍在后台处理中（已用时 ${duration}）`,
+          ? `⏱️ 仍在推进「${focusHeadline}」· 已用时 ${duration}`
+          : `⏱️ 正在分析需求并推进处理 · 已用时 ${duration}`,
       );
     }
 
@@ -256,7 +250,7 @@ export class AppendOnlyProgressLog {
     if (!this.capNoted) {
       this.capNoted = true;
       const duration = formatElapsedDuration(elapsedSec);
-      this.appendBullet(`- ⏳ 任务仍在后台处理中，完成后将直接更新最终结果（已用时 ${duration}）`);
+      this.appendEntry(`> ⏱️ 任务仍在后台处理中，完成后将直接更新最终结果 · 已用时 ${duration}`);
     }
     return this.text;
   }

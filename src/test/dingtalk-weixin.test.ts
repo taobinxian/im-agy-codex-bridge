@@ -14,6 +14,7 @@ import {
 } from '../dingtalk/bot-client.js';
 import { extractAtUserDirectives, formatPlainAtMentions, validateSendableFilePath } from '../mentions.js';
 import { Orchestrator } from '../orchestrator.js';
+import { APPEND_ONLY_INITIAL_PROGRESS } from '../progress.js';
 import { buildAgyPrompt } from '../runners/agy-runner.js';
 import { buildCodexPrompt } from '../runners/codex-runner.js';
 import { runWeixinLogin } from '../scripts/weixin-login.js';
@@ -1046,7 +1047,7 @@ test('Single-bot DingTalk hides group @ directives during streaming and sends a 
   for (let i = 1; i < streamingFrames.length; i += 1) {
     assert.ok(streamingFrames[i].startsWith(streamingFrames[i - 1]));
   }
-  assert.ok(streamingFrames.some((frame) => frame.startsWith('[Codex]\n\n⏳ 已收到，正在处理中') && frame.includes('✍️ 正在整理最终回复...')));
+  assert.ok(streamingFrames.some((frame) => frame.startsWith('[Codex]\n\n> 🤖 **已收到任务，正在处理中**') && frame.includes('✍️ 正在整理最终回复...')));
   assert.ok(streams.every((call) => !JSON.stringify(call.body).includes('[AT_USER')));
   const final = streams.at(-1)!;
   const { outTrackId, content } = final.body as { outTrackId: string; content: string };
@@ -1127,7 +1128,7 @@ for (const physicalBot of ['agy', 'codex'] as const) {
       assert.equal(calls.length - start, 4);
       assert.equal(progress.url.pathname, '/v1.0/card/instances/createAndDeliver');
       const card = progress.body as { outTrackId: string; cardData: { cardParamMap: { content: string } } };
-      assert.ok(card.cardData.cardParamMap.content.startsWith(`${replyPrefix}⏳`));
+      assert.ok(card.cardData.cardParamMap.content.startsWith(`${replyPrefix}${APPEND_ONLY_INITIAL_PROGRESS}`));
       assertDingTalkCardStarted(startUpdate, card.outTrackId);
       assertDingTalkCardStream(initial, card.outTrackId, card.cardData.cardParamMap.content, false, false, 'content');
       const update = final.body as { content: string };
