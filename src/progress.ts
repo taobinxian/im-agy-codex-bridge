@@ -90,3 +90,155 @@ export function renderFriendlyProgressBody(opts: {
   }
   return parts.join('\n\n');
 }
+
+export const APPEND_ONLY_INITIAL_PROGRESS = '⏳ 已收到，正在处理中（发送 `/stop` 可随时取消）';
+
+export interface AppendOnlyProgressInput {
+  style: 'friendly' | 'technical';
+  statusLine?: string;
+  focus?: string;
+  steps?: ProgressStep[];
+  toolEvents: string[];
+  partialText: string;
+  elapsedSec: number;
+  nowMs: number;
+}
+
+const STEP_STATUS_ICONS: Record<ProgressStep['status'], string> = {
+  done: '✅',
+  in_progress: '🔄',
+  pending: '⬜',
+  skipped: '⏭️',
+  failed: '⚠️',
+};
+
+/**
+ * Maintains a strictly append-only markdown progress log for channels whose
+ * streaming card API (such as DingTalk AI Card) only appends character deltas.
+ */
+export class AppendOnlyProgressLog {
+  private text = APPEND_ONLY_INITIAL_PROGRESS;
+  private lastAppendAt: number;
+  private planShown = false;
+  private progressHeaderShown = false;
+  private readonly reportedStepStates = new Map<string, ProgressStep['status']>();
+  private lastActiveLabel = '';
+  private lastToolEvent = '';
+  private writingNoted = false;
+  private reassured = false;
+  private capNoted = false;
+
+  constructor(startedAt: number) {
+    this.lastAppendAt = startedAt;
+  }
+
+  get currentText(): string {
+    return this.text;
+  }
+
+  reset(nowMs: number): string {
+    this.text = APPEND_ONLY_INITIAL_PROGRESS;
+    this.lastAppendAt = nowMs;
+    this.planShown = false;
+    this.progressHeaderShown = false;
+    this.reportedStepStates.clear();
+    this.lastActiveLabel = '';
+    this.lastToolEvent = '';
+    this.writingNoted = false;
+    this.reassured = false;
+    this.capNoted = false;
+    return this.text;
+  }
+
+  private appendBullet(line: string): void {
+    const cleanLine = line.trim();
+    if (!cleanLine) return;
+    if (!this.progressHeaderShown) {
+      this.text += '\n\n**实时进展**';
+      this.progressHeaderShown = true;
+    }
+    this.text += `\n${cleanLine}`;
+  }
+
+  advance(opts: AppendOnlyProgressInput): { changed: boolean; text: string } {
+    const before = this.text;
+    const duration = formatElapsedDuration(opts.elapsedSec);
+
+    if (!this.planShown && opts.steps && opts.steps.length > 0) {
+      this.planShown = true;
+      if (!this.progressHeaderShown) {
+        const list = opts.steps.map((step, idx) => `${idx + 1}. ${step.title.trim()}`).join('\n');
+        this.text += `\n\n**计划步骤**\n${list}`;
+      } else {
+        const inline = opts.steps.map((step, idx) => `${idx + 1}.${step.title.trim()}`).join(' / ');
+        this.appendBullet(`- 📋 已规划 ${opts.steps.length} 个步骤：${inline}（${duration}）`);
+      }
+    }
+
+    for (const step of opts.steps ?? []) {
+      if (step.status !== 'done' && step.status !== 'failed' && step.status !== 'skipped') continue;
+      const title = step.title.trim();
+      if (!title || this.reportedStepStates.get(title) === step.status) continue;
+      this.reportedStepStates.set(title, step.status);
+      this.appendBullet(`- ${STEP_STATUS_ICONS[step.status]} ${title}（${duration}）`);
+    }
+
+    const activeStep = opts.steps?.find((step) => step.status === 'in_progress')?.title.trim() || '';
+    const focusHeadline = opts.focus?.trim() || activeStep;
+    const latestTool = opts.toolEvents.at(-1)?.trim() || '';
+
+    if (opts.style === 'technical') {
+      if (focusHeadline && focusHeadline !== this.lastActiveLabel) {
+        this.lastActiveLabel = focusHeadline;
+        this.appendBullet(`- 🔄 ${focusHeadline}（${duration}）`);
+      }
+      if (latestTool && latestTool !== this.lastToolEvent) {
+        this.lastToolEvent = latestTool;
+        this.appendBullet(`- 🔧 \`${latestTool}\`（${duration}）`);
+      }
+    } else if (focusHeadline) {
+      if (focusHeadline !== this.lastActiveLabel) {
+        this.lastActiveLabel = focusHeadline;
+        this.appendBullet(`- 🔄 **${focusHeadline}**（${duration}）`);
+      }
+    } else if (latestTool) {
+      const action = describeFriendlyAction(latestTool);
+      if (action && action !== this.lastActiveLabel) {
+        this.lastActiveLabel = action;
+        this.appendBullet(`- 🔄 ${action}（${duration}）`);
+      }
+    }
+
+    const hasUnfinishedSteps = Boolean(
+      opts.steps?.some((step) => step.status === 'in_progress' || step.status === 'pending'),
+    );
+    if (!this.writingNoted && opts.partialText.trim() && !hasUnfinishedSteps) {
+      this.writingNoted = true;
+      this.appendBullet(`- ✍️ 正在整理最终回复...（${duration}）`);
+    }
+
+    if (!this.reassured && opts.elapsedSec >= 90) {
+      this.reassured = true;
+      this.appendBullet(`- 💡 任务较复杂，正在后台持续处理中，做好后会直接发消息通知你，可以先忙别的。（${duration}）`);
+    }
+
+    if (this.text === before && opts.nowMs - this.lastAppendAt >= 120_000) {
+      this.appendBullet(`- ⏳ 仍在后台持续处理中（已用时 ${duration}）`);
+    }
+
+    const changed = this.text !== before;
+    if (changed) {
+      this.lastAppendAt = opts.nowMs;
+    }
+    return { changed, text: this.text };
+  }
+
+  appendCapNotice(elapsedSec: number): string {
+    if (!this.capNoted) {
+      this.capNoted = true;
+      const duration = formatElapsedDuration(elapsedSec);
+      this.appendBullet(`- ⏳ 任务仍在后台处理中，完成后将直接更新最终结果（已用时 ${duration}）`);
+    }
+    return this.text;
+  }
+}

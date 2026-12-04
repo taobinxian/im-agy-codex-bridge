@@ -19,7 +19,13 @@ import {
   type AtReplacement,
   type PeerTarget,
 } from './mentions.js';
-import { describeFriendlyAction, formatElapsedDuration, renderFriendlyProgressBody } from './progress.js';
+import {
+  APPEND_ONLY_INITIAL_PROGRESS,
+  AppendOnlyProgressLog,
+  describeFriendlyAction,
+  formatElapsedDuration,
+  renderFriendlyProgressBody,
+} from './progress.js';
 import { AgyRunner, type AgyRunInput, type AgyRunResult } from './runners/agy-runner.js';
 import { buildCodexSessionName, CodexRunner, type CodexRunInput, type CodexRunResult } from './runners/codex-runner.js';
 import type { ProgressStep, RunnerProgress } from './runners/process-utils.js';
@@ -603,6 +609,7 @@ export class Orchestrator {
     if (this.shuttingDown) return;
     const bot = this.bots[params.targetBot];
     const supportsCardEdit = bot.supportsCardEdit !== false;
+    const appendOnlyProgress = supportsCardEdit && Boolean(bot.appendOnlyCardStream);
     const suppressInitialProgress = Boolean(bot.suppressInitialProgressMessage);
     const peerBotId: BotId = params.targetBot === 'agy' ? 'codex' : 'agy';
     const activeKey = `${params.targetBot}:${params.sessionKey}`;
@@ -611,6 +618,7 @@ export class Orchestrator {
 
     const session = this.stateStore.getSession(params.sessionKey);
     const startedAt = Date.now();
+    const appendOnlyLog = appendOnlyProgress ? new AppendOnlyProgressLog(startedAt) : undefined;
 
     let reactionId: string | undefined;
     let progressMsgId: string | undefined;
@@ -681,8 +689,96 @@ export class Orchestrator {
         return;
       }
       const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
-      const body = renderLiveBody(elapsedSec);
       const duration = formatElapsedDuration(elapsedSec);
+
+      if (appendOnlyLog) {
+        if (progressPatchCount >= this.maxProgressPatches) {
+          if (progressCardCount < this.maxProgressCards) {
+            rotating = true;
+            const oldId = progressMsgId;
+            const oldBody = appendOnlyLog.currentText;
+            const freshBody = appendOnlyLog.reset(Date.now());
+            inFlightPatch = inFlightPatch
+              .then(async () => {
+                if (finished) return;
+                await bot
+                  .updateMarkdownCard(oldId, oldBody, {
+                    template: 'grey',
+                  })
+                  .catch(() => false);
+                if (finished) return;
+                const nextIds = await bot.sendMarkdownCard(params.chatId, freshBody, {
+                  template: 'wathet',
+                });
+                this.markSentMessageIds(nextIds);
+                if (nextIds[0]) {
+                  progressMsgId = nextIds[0];
+                  activeTurn.progressMsgId = nextIds[0];
+                  progressCardCount += 1;
+                  progressPatchCount = 0;
+                  lastPatchAt = Date.now();
+                  patchPending = false;
+                } else {
+                  patchDisabled = true;
+                }
+              })
+              .catch(() => {
+                patchDisabled = true;
+              })
+              .finally(() => {
+                rotating = false;
+              });
+            return;
+          }
+
+          if (!capNoticeSent) {
+            capNoticeSent = true;
+            patchDisabled = true;
+            patchPending = false;
+            const targetId = progressMsgId;
+            const capBody = appendOnlyLog.appendCapNotice(elapsedSec);
+            inFlightPatch = inFlightPatch
+              .then(async () => {
+                if (finished) return;
+                await bot.updateMarkdownCard(targetId, capBody, {
+                  template: 'wathet',
+                });
+              })
+              .catch(() => undefined);
+          }
+          return;
+        }
+
+        const next = appendOnlyLog.advance({
+          style: this.progressStyle,
+          statusLine,
+          focus: focusText,
+          steps: progressSteps,
+          toolEvents,
+          partialText: extractAtUserDirectives(partialText, true).cleanedText,
+          elapsedSec,
+          nowMs: Date.now(),
+        });
+        patchPending = false;
+        if (!next.changed) return;
+        lastPatchAt = Date.now();
+        progressPatchCount += 1;
+        const targetId = progressMsgId;
+        inFlightPatch = inFlightPatch
+          .then(async () => {
+            if (finished) return;
+            const ok = await bot.updateMarkdownCard(targetId, next.text, { template: 'wathet' });
+            if (!ok) {
+              patchDisabled = true;
+            }
+          })
+          .catch(() => {
+            patchDisabled = true;
+          });
+        return;
+      }
+
+      const body = renderLiveBody(elapsedSec);
       const footer = `⏱️ 已用时 ${duration} · 发送 \`/stop\` 可取消`;
       lastPatchAt = Date.now();
       patchPending = false;
@@ -829,11 +925,16 @@ export class Orchestrator {
       if (this.shuttingDown) return;
       if (!suppressInitialProgress) {
         try {
-          const initIds = await bot.sendMarkdownCard(params.chatId, '⏳ 已收到，正在思考和准备处理...', {
-            replyToMessageId: params.replyToMessageId,
-            footer: `⏱️ 已用时 ${formatElapsedDuration(0)} · 发送 \`/stop\` 可取消`,
-            template: 'wathet',
-          });
+          const initIds = appendOnlyProgress
+            ? await bot.sendMarkdownCard(params.chatId, APPEND_ONLY_INITIAL_PROGRESS, {
+                replyToMessageId: params.replyToMessageId,
+                template: 'wathet',
+              })
+            : await bot.sendMarkdownCard(params.chatId, '⏳ 已收到，正在思考和准备处理...', {
+                replyToMessageId: params.replyToMessageId,
+                footer: `⏱️ 已用时 ${formatElapsedDuration(0)} · 发送 \`/stop\` 可取消`,
+                template: 'wathet',
+              });
           this.markSentMessageIds(initIds);
           progressMsgId = initIds[0];
           activeTurn.progressMsgId = progressMsgId;

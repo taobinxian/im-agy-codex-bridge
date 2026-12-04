@@ -28,7 +28,13 @@ import {
   type AtReplacement,
 } from '../mentions.js';
 import { Orchestrator, type AgyRunnerLike, type BotMessenger, type CodexRunnerLike } from '../orchestrator.js';
-import { describeFriendlyAction, formatElapsedDuration, renderFriendlyProgressBody } from '../progress.js';
+import {
+  APPEND_ONLY_INITIAL_PROGRESS,
+  AppendOnlyProgressLog,
+  describeFriendlyAction,
+  formatElapsedDuration,
+  renderFriendlyProgressBody,
+} from '../progress.js';
 import { AgyStreamAccumulator, buildAgyPrompt } from '../runners/agy-runner.js';
 import { runChildProcess, type RunnerProgress } from '../runners/process-utils.js';
 import { StateStore } from '../state.js';
@@ -1475,4 +1481,99 @@ test('Orchestrator shows the active step and then the concrete focus in live car
     releaseFirst();
     await flushMicrotasks(10);
   }
+});
+
+test('AppendOnlyProgressLog maintains strict prefix monotonicity across friendly and technical updates', () => {
+  const startedAt = 1_000_000;
+  const log = new AppendOnlyProgressLog(startedAt);
+  let prev = log.currentText;
+  assert.equal(prev, APPEND_ONLY_INITIAL_PROGRESS);
+
+  const assertAdvanced = (input: Parameters<AppendOnlyProgressLog['advance']>[0], expectChanged: boolean) => {
+    const res = log.advance(input);
+    assert.equal(res.changed, expectChanged);
+    assert.ok(res.text.startsWith(prev));
+    assert.equal(res.text.trim(), res.text);
+    prev = res.text;
+    return res.text;
+  };
+
+  // Duplicate friendly actions should not emit new lines.
+  const firstTool = assertAdvanced({
+    style: 'friendly', toolEvents: ['read_file (/tmp/a.md)'], partialText: '', elapsedSec: 3, nowMs: startedAt + 3_000,
+  }, true);
+  assert.match(firstTool, /\*\*实时进展\*\*\n- 🔄 正在查阅相关资料（3秒）$/);
+  assertAdvanced({
+    style: 'friendly', toolEvents: ['read_file (/tmp/b.md)'], partialText: '', elapsedSec: 8, nowMs: startedAt + 8_000,
+  }, false);
+
+  // Plan arrival and step progression strictly append without rewriting earlier lines.
+  const withPlan = assertAdvanced({
+    style: 'friendly',
+    steps: [{ title: '核对错题', status: 'in_progress' }, { title: '导出PDF', status: 'pending' }],
+    toolEvents: ['read_file (/tmp/b.md)'],
+    partialText: '',
+    elapsedSec: 12,
+    nowMs: startedAt + 12_000,
+  }, true);
+  assert.match(withPlan, /- 📋 已规划 2 个步骤：1\.核对错题 \/ 2\.导出PDF（12秒）\n- 🔄 \*\*核对错题\*\*（12秒）$/);
+
+  const withDoneAndFocus = assertAdvanced({
+    style: 'friendly',
+    focus: '正在导出四份打印版PDF',
+    steps: [{ title: '核对错题', status: 'done' }, { title: '导出PDF', status: 'in_progress' }],
+    toolEvents: ['write_file (/tmp/a.pdf)'],
+    partialText: '',
+    elapsedSec: 45,
+    nowMs: startedAt + 45_000,
+  }, true);
+  assert.match(withDoneAndFocus, /- ✅ 核对错题（45秒）\n- 🔄 \*\*正在导出四份打印版PDF\*\*（45秒）$/);
+
+  // Final reply drafting + 90s reassurance only appear once each.
+  const withDraftAnd90s = assertAdvanced({
+    style: 'friendly',
+    focus: '正在导出四份打印版PDF',
+    steps: [{ title: '核对错题', status: 'done' }, { title: '导出PDF', status: 'done' }],
+    toolEvents: ['write_file (/tmp/a.pdf)'],
+    partialText: '已完成所有导出',
+    elapsedSec: 95,
+    nowMs: startedAt + 95_000,
+  }, true);
+  assert.match(withDraftAnd90s, /- ✅ 导出PDF（1分35秒）\n- ✍️ 正在整理最终回复\.\.\.（1分35秒）\n- 💡 任务较复杂/);
+
+  // Short quiet heartbeat emits nothing; >=120s quiet heartbeat emits once.
+  assertAdvanced({
+    style: 'friendly',
+    focus: '正在导出四份打印版PDF',
+    steps: [{ title: '核对错题', status: 'done' }, { title: '导出PDF', status: 'done' }],
+    toolEvents: ['write_file (/tmp/a.pdf)'],
+    partialText: '已完成所有导出',
+    elapsedSec: 125,
+    nowMs: startedAt + 125_000,
+  }, false);
+  const keepAlive = assertAdvanced({
+    style: 'friendly',
+    focus: '正在导出四份打印版PDF',
+    steps: [{ title: '核对错题', status: 'done' }, { title: '导出PDF', status: 'done' }],
+    toolEvents: ['write_file (/tmp/a.pdf)'],
+    partialText: '已完成所有导出',
+    elapsedSec: 220,
+    nowMs: startedAt + 220_000,
+  }, true);
+  assert.match(keepAlive, /- ⏳ 仍在后台持续处理中（已用时 3分40秒）$/);
+
+  const capped = log.appendCapNotice(225);
+  assert.ok(capped.startsWith(prev));
+  assert.match(capped, /已完成将直接更新最终结果|完成后将直接更新最终结果/);
+  assert.equal(log.appendCapNotice(230), capped);
+
+  // Technical mode also strictly appends raw tool events without overwriting history.
+  const techLog = new AppendOnlyProgressLog(startedAt);
+  const techInit = techLog.currentText;
+  const techStep = techLog.advance({
+    style: 'technical', toolEvents: ['run_command (npm test)'], partialText: '', elapsedSec: 5, nowMs: startedAt + 5_000,
+  });
+  assert.equal(techStep.changed, true);
+  assert.ok(techStep.text.startsWith(techInit));
+  assert.match(techStep.text, /\*\*实时进展\*\*\n- 🔧 `run_command \(npm test\)`（5秒）$/);
 });

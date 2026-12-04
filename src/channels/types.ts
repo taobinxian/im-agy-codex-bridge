@@ -54,6 +54,7 @@ export interface BotMessenger {
   readonly displayName: string;
   readonly maxChunkChars?: number;
   readonly supportsCardEdit?: boolean;
+  readonly appendOnlyCardStream?: boolean;
   readonly suppressInitialProgressMessage?: boolean;
   sendTyping?(chatId: string, active: boolean): Promise<void>;
   formatAtMentions?(text: string, replacements: AtReplacement[]): string;

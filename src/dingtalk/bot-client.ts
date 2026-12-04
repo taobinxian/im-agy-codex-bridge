@@ -125,6 +125,7 @@ export class DingTalkBotClient implements BotMessenger {
   get id(): BotId { return this.botConfig.id; }
   get displayName(): string { return this.botConfig.name; }
   get supportsCardEdit(): boolean { return Boolean(this.botConfig.cardTemplateId); }
+  get appendOnlyCardStream(): boolean { return this.supportsCardEdit; }
 
   async init() {
     await this.tokens.getAccessToken();
@@ -385,6 +386,7 @@ export function createDingTalkAgentMessenger(
     channel: transport.channel,
     maxChunkChars: transport.maxChunkChars,
     get supportsCardEdit() { return transport.supportsCardEdit; },
+    get appendOnlyCardStream() { return transport.appendOnlyCardStream; },
     formatAtMentions: transport.formatAtMentions.bind(transport),
     sendText: (chatId, text, replyToMessageId) =>
       transport.sendMarkdownCard(chatId, text, { replyToMessageId }, replyPrefix),

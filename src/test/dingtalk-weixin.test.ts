@@ -443,6 +443,7 @@ test('DingTalk streams initial progress and closes progress cards on error, comp
   await client.start(async () => undefined);
   stream.emit(dingGroup);
   assert.equal(client.supportsCardEdit, true);
+  assert.equal(client.appendOnlyCardStream, true);
   await client.init();
   for (const [template, finalContent] of [['red', 'failed'], ['blue', 'done'], ['grey', 'archived']] as const) {
     const start = calls.length;
@@ -926,7 +927,7 @@ test('DingTalk relays group work with the peer bot robot code and inbound corpId
   assert.deepEqual(stateStore.getSession('wx:group-id').recentMessages, []);
 });
 
-test('DingTalk streams 120 progress patches and the final reply on one AI Card', async (t) => {
+test('DingTalk streams append-only progress patches and replaces cleanly on final AI Card frame', async (t) => {
   const dir = configEnv(t, {
     DINGTALK_AGY_CLIENT_ID: 'single-client', DINGTALK_AGY_CLIENT_SECRET: 'synthetic',
     DINGTALK_AGY_CARD_TEMPLATE_ID: 'single-template', PROGRESS_STYLE: 'friendly',
@@ -943,13 +944,41 @@ test('DingTalk streams 120 progress patches and the final reply on one AI Card',
   const orchestrator = new Orchestrator({
     config, stateStore, agyBot: transport, codexBot: transport, singleBotMode: true,
     progressPatchIntervalMs: 1, finalNewMessageAfterSec: 0,
-    maxProgressPatches: 120, maxProgressCards: 1,
+    maxProgressPatches: 4, maxProgressCards: 1,
     agyRunner: { async run(input) {
-      for (let step = 1; step <= 121; step += 1) {
-        now += 1000;
-        input.onProgress?.({ toolEvent: `read_file (/tmp/notes-${step}.md)` });
-        await eventually(() => cardStreams().length >= step + 1);
-      }
+      // Duplicate tool category should only emit one intermediate patch.
+      now += 2000;
+      input.onProgress?.({ toolEvent: 'read_file (/tmp/notes-1.md)' });
+      await eventually(() => cardStreams().length >= 2);
+      now += 2000;
+      input.onProgress?.({ toolEvent: 'read_file (/tmp/notes-2.md)' });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.equal(cardStreams().length, 2);
+
+      // Step plan + focus + completion + 90s reassurance -> hits maxProgressPatches=4, then cap notice.
+      now += 3000;
+      input.onProgress?.({
+        steps: [{ title: '整理资料', status: 'in_progress' }, { title: '导出成品', status: 'pending' }],
+      });
+      await eventually(() => cardStreams().length >= 3);
+
+      now += 15_000;
+      input.onProgress?.({
+        focus: '正在导出四份练习PDF',
+        steps: [{ title: '整理资料', status: 'done' }, { title: '导出成品', status: 'in_progress' }],
+      });
+      await eventually(() => cardStreams().length >= 4);
+
+      now += 75_000;
+      input.onProgress?.({
+        focus: '正在复核打印排版',
+        steps: [{ title: '整理资料', status: 'done' }, { title: '导出成品', status: 'done' }],
+      });
+      await eventually(() => cardStreams().length >= 5);
+
+      now += 2000;
+      input.onProgress?.({ toolEvent: 'write_file (/tmp/out.pdf)' });
+      await eventually(() => cardStreams().length >= 6);
       return { replyText: '制作完成' };
     } },
   });
@@ -959,14 +988,19 @@ test('DingTalk streams 120 progress patches and the final reply on one AI Card',
 
   assert.equal(calls.filter((call) => call.url.pathname === '/v1.0/card/instances/createAndDeliver').length, 1);
   const updates = cardStreams();
-  assert.equal(updates.length, 123); // Initial stream, 120 progress patches, cap notice, and final reply.
+  assert.equal(updates.length, 7); // Initial stream, 4 append-only progress patches, cap notice, and final reply.
   const { outTrackId } = updates[0].body as { outTrackId: string };
-  const { content } = updates[120].body as { content: string };
-  assertDingTalkCardStream(updates[120], outTrackId, content, false, false, 'content');
-  assert.match(content, /^⏳ 正在查阅相关资料\.\.\.[\s\S]*已用时 2分钟/);
-  assert.doesNotMatch(content, /read_file|\/tmp\/|任务仍在后台处理中/);
-  assert.match((updates[121].body as { content: string }).content, /任务仍在后台处理中/);
-  assertDingTalkCardStream(updates[122], outTrackId, '制作完成\n\n✅ 完成 · 用时 2分1秒', true, false, 'content');
+  const streamingFrames = updates.slice(0, 6).map((call) => {
+    const body = call.body as { content: string };
+    assertDingTalkCardStream(call, outTrackId, body.content, false, false, 'content');
+    return body.content;
+  });
+  for (let i = 1; i < streamingFrames.length; i += 1) {
+    assert.ok(streamingFrames[i].startsWith(streamingFrames[i - 1]), `Frame ${i} broke append-only prefix invariant`);
+  }
+  assert.doesNotMatch(streamingFrames.at(-1)!, /read_file|\/tmp\/|⏱️ 已用时/);
+  assert.match(streamingFrames.at(-1)!, /任务较复杂.*任务仍在后台处理中，完成后将直接更新最终结果/s);
+  assertDingTalkCardStream(updates[6], outTrackId, '制作完成\n\n✅ 完成 · 用时 1分39秒', true, false, 'content');
 });
 
 test('Single-bot DingTalk hides group @ directives during streaming and sends a notice after the final card', async (t) => {
@@ -982,6 +1016,7 @@ test('Single-bot DingTalk hides group @ directives during streaming and sends a 
   const stateStore = new StateStore(path.join(dir, 'bridge.json'), dir);
   const replyText = '请查看处理结果。\n\n[AT_USER:staff-2:杨正云]';
   const webhook = 'https://webhook.example/session';
+  const cardStreams = () => calls.filter((call) => call.url.pathname === '/v1.0/card/streaming');
   const orchestrator = new Orchestrator({
     config, stateStore, singleBotMode: true, defaultBotId: 'agy', disableRelay: true,
     agyBot: transport,
@@ -992,9 +1027,8 @@ test('Single-bot DingTalk hides group @ directives during streaming and sends a 
         assert.equal(input.senderUserId, 'staff-id');
         assert.deepEqual(input.inboundMentionUserIds, ['staff-2']);
         input.onProgress?.({ partialText: '请查看处理结果。\n\n[AT_USER:staff-' });
-        await eventually(() => calls.length >= 5);
+        await eventually(() => cardStreams().some((call) => JSON.stringify(call.body).includes('正在整理最终回复...')));
         input.onProgress?.({ partialText: replyText });
-        await eventually(() => calls.length >= 6);
         return { replyText, sessionName: 'dt-mention' };
       },
       async closeSession() {},
@@ -1006,11 +1040,15 @@ test('Single-bot DingTalk hides group @ directives during streaming and sends a 
     sessionWebhook: webhook, sessionWebhookExpiredTime: Date.now() + 120_000,
   });
   await eventually(() => stateStore.getSession('dt:group-id').recentMessages.some((message) => message.senderRole === 'codex'));
-  const cardStreams = calls.filter((call) => call.url.pathname === '/v1.0/card/streaming');
-  assert.ok(cardStreams.some((call) => JSON.stringify(call.body).includes('✍️ 正在整理最终回复...') &&
-    JSON.stringify(call.body).includes('请查看处理结果。 ▌')));
-  assert.ok(cardStreams.every((call) => !JSON.stringify(call.body).includes('[AT_USER')));
-  const final = cardStreams.at(-1)!;
+  const streams = cardStreams();
+  const streamingFrames = streams.slice(0, -1).map((call) => (call.body as { content: string }).content);
+  assert.ok(streamingFrames.length >= 2);
+  for (let i = 1; i < streamingFrames.length; i += 1) {
+    assert.ok(streamingFrames[i].startsWith(streamingFrames[i - 1]));
+  }
+  assert.ok(streamingFrames.some((frame) => frame.startsWith('[Codex]\n\n⏳ 已收到，正在处理中') && frame.includes('✍️ 正在整理最终回复...')));
+  assert.ok(streams.every((call) => !JSON.stringify(call.body).includes('[AT_USER')));
+  const final = streams.at(-1)!;
   const { outTrackId, content } = final.body as { outTrackId: string; content: string };
   assertDingTalkCardStream(final, outTrackId, content, true, false, 'content');
   assert.match(content, /^\[Codex\]\n\n请查看处理结果。\n\n✅ 完成/);
