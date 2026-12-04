@@ -1,6 +1,6 @@
 {
   "name": "im-agy-codex-bridge",
-  "version": "1.3.8",
+  "version": "1.3.9",
   "description": "Bridge, Antigravity plugin, and Agent Skill connecting Antigravity (agy) and OpenAI Codex (acpx) to Feishu/Lark, Telegram, DingTalk, personal WeChat, and WeCom Smart Bot Long Connection (企业微信智能机器人长连接)",
   "type": "module",
   "license": "MIT",

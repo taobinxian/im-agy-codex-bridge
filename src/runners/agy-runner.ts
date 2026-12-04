@@ -297,6 +297,7 @@ export function buildAgyPrompt(input: AgyRunInput, config: AppConfig): string {
     ``,
     ...displayRules,
     '执行多步骤或耗时任务时，请调用 `update_steps`（列出 3～6 个通俗中文步骤）和 `update_focus`（说明此刻具体在做什么），面向普通用户用大白话表达，避免出现英文工具名、文件名或技术术语。',
+    '执行命令时的 toolSummary 也请使用简短中文短语（如“检查服务器配置”“上传网页文件”），便于实时展示给用户。',
     ``,
     ...collaborationSection,
     ``,

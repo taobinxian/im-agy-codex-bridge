@@ -14,12 +14,15 @@ export function formatElapsedDuration(elapsedSec: number): string {
 }
 
 export function describeFriendlyAction(rawToolEvent: string): string {
-  const event = rawToolEvent.trim();
+  const event = rawToolEvent.trim().replace(
+    /^mcp_[a-z0-9-]+_[a-z0-9-]+_(?=(?:run_checks|batch_search|fast_read_slices|fast_quick_outline|read_slices|quick_outline)\b)/i,
+    '',
+  );
   // Match the tool label first so command arguments and paths cannot select another tool category.
   if (/^(?:write_file|edit_file|apply_edits|replace_file_content|multi_replace_file_content|apply_patch|apply patch|(?:write|edit) file)\b/i.test(event)) {
     return /\.(pdf|docx|xlsx|pptx|html)\b/i.test(event) ? '正在生成文档与页面' : '正在整理和编写内容';
   }
-  if (/^(?:read_file|view_file|fast_read_slices|fast_quick_outline|find_by_name|grep_search|list_dir|batch_search|read files?|list files|search for)\b/i.test(event)) {
+  if (/^(?:read_file|view_file|fast_read_slices|fast_quick_outline|read_slices|quick_outline|find_by_name|grep_search|list_dir|batch_search|read files?|list files|search for)\b/i.test(event)) {
     return '正在查阅相关资料';
   }
   if (/^(?:search_web|read_url_content|web_search)\b/i.test(event)) return '正在联网检索资料';
@@ -31,7 +34,8 @@ export function describeFriendlyAction(rawToolEvent: string): string {
   if (commandLabel.test(event) || shellHint.test(event)) {
     if (/acpx|codex/i.test(event)) return '正在后台制作成品（较复杂，可能需要几分钟）';
     if (/\bdws\b|dingtalk/i.test(event)) return '正在读取或同步钉钉信息';
-    if (/pytest|jest|vitest|npm\s+test|node\s+--test|agent-browser|playwright|screenshot|verify/i.test(event)) {
+    if (/\b(?:ssh|sshpass|scp|rsync|nginx|systemctl|docker|deploy)\b/i.test(event)) return '正在连接服务器并处理部署配置';
+    if (/pytest|jest|vitest|npm\s+test|node\s+--test|agent-browser|playwright|screenshot|verify|\bcurl\b/i.test(event)) {
       return '正在自查与验证成品效果';
     }
     if (/weasyprint|chrome|wkhtmltopdf|soffice|libreoffice|pandoc|\bpdf\b/i.test(event)) return '正在排版并导出文件';
@@ -92,6 +96,7 @@ export function renderFriendlyProgressBody(opts: {
 }
 
 export const APPEND_ONLY_INITIAL_PROGRESS = '⏳ 已收到，正在处理中（发送 `/stop` 可随时取消）';
+export const APPEND_ONLY_KEEPALIVE_MS = 30_000;
 
 export interface AppendOnlyProgressInput {
   style: 'friendly' | 'technical';
@@ -124,6 +129,7 @@ export class AppendOnlyProgressLog {
   private readonly reportedStepStates = new Map<string, ProgressStep['status']>();
   private lastActiveLabel = '';
   private lastToolEvent = '';
+  private lastToolAction = '';
   private writingNoted = false;
   private reassured = false;
   private capNoted = false;
@@ -144,6 +150,7 @@ export class AppendOnlyProgressLog {
     this.reportedStepStates.clear();
     this.lastActiveLabel = '';
     this.lastToolEvent = '';
+    this.lastToolAction = '';
     this.writingNoted = false;
     this.reassured = false;
     this.capNoted = false;
@@ -199,11 +206,19 @@ export class AppendOnlyProgressLog {
     } else if (focusHeadline) {
       if (focusHeadline !== this.lastActiveLabel) {
         this.lastActiveLabel = focusHeadline;
+        this.lastToolAction = latestTool ? describeFriendlyAction(latestTool) : '';
         this.appendBullet(`- 🔄 **${focusHeadline}**（${duration}）`);
+      } else if (latestTool) {
+        const action = describeFriendlyAction(latestTool);
+        if (action && action !== this.lastToolAction) {
+          this.lastToolAction = action;
+          this.appendBullet(`- ▸ ${action}（${duration}）`);
+        }
       }
     } else if (latestTool) {
       const action = describeFriendlyAction(latestTool);
-      if (action && action !== this.lastActiveLabel) {
+      if (action && action !== this.lastToolAction) {
+        this.lastToolAction = action;
         this.lastActiveLabel = action;
         this.appendBullet(`- 🔄 ${action}（${duration}）`);
       }
@@ -222,8 +237,12 @@ export class AppendOnlyProgressLog {
       this.appendBullet(`- 💡 任务较复杂，正在后台持续处理中，做好后会直接发消息通知你，可以先忙别的。（${duration}）`);
     }
 
-    if (this.text === before && opts.nowMs - this.lastAppendAt >= 120_000) {
-      this.appendBullet(`- ⏳ 仍在后台持续处理中（已用时 ${duration}）`);
+    if (this.text === before && opts.nowMs - this.lastAppendAt >= APPEND_ONLY_KEEPALIVE_MS) {
+      this.appendBullet(
+        focusHeadline
+          ? `- ⏳ 仍在推进「${focusHeadline}」（已用时 ${duration}）`
+          : `- ⏳ 仍在后台处理中（已用时 ${duration}）`,
+      );
     }
 
     const changed = this.text !== before;

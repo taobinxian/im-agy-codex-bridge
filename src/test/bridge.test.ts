@@ -51,14 +51,15 @@ test('describeFriendlyAction classifies tools and shell hints without revealing 
   const cases: Array<[string, string[]]> = [
     ['正在生成文档与页面', ['write_file (/tmp/brief.PDF)', 'apply_edits (/tmp/page.html)', 'apply_patch (/tmp/deck.pptx)']],
     ['正在整理和编写内容', ['edit_file (/tmp/brief.md)', 'replace_file_content', 'multi_replace_file_content']],
-    ['正在查阅相关资料', ['read_file', 'view_file', 'fast_read_slices', 'fast_quick_outline', 'find_by_name',
-      'grep_search', 'list_dir', 'batch_search', 'Read file /tmp/brief.md', 'List files in /tmp', 'Search for pytest']],
+    ['正在查阅相关资料', ['read_file', 'view_file', 'fast_read_slices', 'fast_quick_outline', 'mcp_agy-fast_fast_read_slices',
+      'find_by_name', 'grep_search', 'list_dir', 'batch_search', 'Read file /tmp/brief.md', 'List files in /tmp', 'Search for pytest']],
     ['正在联网检索资料', ['search_web', 'read_url_content', 'web_search']],
     ['正在跟进后台制作进度', ['manage_task', 'schedule']],
     ['正在协同处理子任务', ['invoke_subagent', 'send_message']],
     ['正在后台制作成品（较复杂，可能需要几分钟）', ['run_command (acpx codex exec)']],
     ['正在读取或同步钉钉信息', ['run_command (dws doc read_file /tmp/notes)', 'Run command: dingtalk sync']],
-    ['正在自查与验证成品效果', ['run_command (pytest /tmp/test_report.py)', 'run_checks (vitest)', 'npm test', 'Run `playwright screenshot`']],
+    ['正在连接服务器并处理部署配置', ['run_command (ssh root@server nginx -t)', 'run_command (scp site.html root@server:/opt/)']],
+    ['正在自查与验证成品效果', ['run_command (pytest /tmp/test_report.py)', 'run_checks (vitest)', 'mcp_agy-fast_fast_run_checks (curl https://example.com)', 'npm test', 'Run `playwright screenshot`']],
     ['正在排版并导出文件', ['run_command (pandoc /tmp/draft.md -o /tmp/out.pdf)', '/bin/zsh -lc "soffice /tmp/draft.docx"']],
     ['正在处理本地文件与任务', ['run_command (git status /tmp/repo)', 'exec_command (ls /tmp/repo)']],
     ['正在处理任务细节', ['unknown_tool (/tmp/read_file.pdf)', 'unknown_tool (pytest)']],
@@ -1529,6 +1530,27 @@ test('AppendOnlyProgressLog maintains strict prefix monotonicity across friendly
   }, true);
   assert.match(withDoneAndFocus, /- ✅ 核对错题（45秒）\n- 🔄 \*\*正在导出四份打印版PDF\*\*（45秒）$/);
 
+  // Different tool category during the same focus emits a sub-action bullet; same category repeats do not.
+  const withSubAction = assertAdvanced({
+    style: 'friendly',
+    focus: '正在导出四份打印版PDF',
+    steps: [{ title: '核对错题', status: 'done' }, { title: '导出PDF', status: 'in_progress' }],
+    toolEvents: ['run_command (ssh root@server nginx -t)'],
+    partialText: '',
+    elapsedSec: 60,
+    nowMs: startedAt + 60_000,
+  }, true);
+  assert.match(withSubAction, /- ▸ 正在连接服务器并处理部署配置（1分钟）$/);
+  assertAdvanced({
+    style: 'friendly',
+    focus: '正在导出四份打印版PDF',
+    steps: [{ title: '核对错题', status: 'done' }, { title: '导出PDF', status: 'in_progress' }],
+    toolEvents: ['run_command (scp a.html root@server:/opt/)'],
+    partialText: '',
+    elapsedSec: 70,
+    nowMs: startedAt + 70_000,
+  }, false);
+
   // Final reply drafting + 90s reassurance only appear once each.
   const withDraftAnd90s = assertAdvanced({
     style: 'friendly',
@@ -1539,17 +1561,17 @@ test('AppendOnlyProgressLog maintains strict prefix monotonicity across friendly
     elapsedSec: 95,
     nowMs: startedAt + 95_000,
   }, true);
-  assert.match(withDraftAnd90s, /- ✅ 导出PDF（1分35秒）\n- ✍️ 正在整理最终回复\.\.\.（1分35秒）\n- 💡 任务较复杂/);
+  assert.match(withDraftAnd90s, /- ✅ 导出PDF（1分35秒）\n- ▸ 正在生成文档与页面（1分35秒）\n- ✍️ 正在整理最终回复\.\.\.（1分35秒）\n- 💡 任务较复杂/);
 
-  // Short quiet heartbeat emits nothing; >=120s quiet heartbeat emits once.
+  // Short quiet heartbeat emits nothing (<30s); >=30s quiet heartbeat emits once with active focus.
   assertAdvanced({
     style: 'friendly',
     focus: '正在导出四份打印版PDF',
     steps: [{ title: '核对错题', status: 'done' }, { title: '导出PDF', status: 'done' }],
     toolEvents: ['write_file (/tmp/a.pdf)'],
     partialText: '已完成所有导出',
-    elapsedSec: 125,
-    nowMs: startedAt + 125_000,
+    elapsedSec: 115,
+    nowMs: startedAt + 115_000,
   }, false);
   const keepAlive = assertAdvanced({
     style: 'friendly',
@@ -1557,10 +1579,10 @@ test('AppendOnlyProgressLog maintains strict prefix monotonicity across friendly
     steps: [{ title: '核对错题', status: 'done' }, { title: '导出PDF', status: 'done' }],
     toolEvents: ['write_file (/tmp/a.pdf)'],
     partialText: '已完成所有导出',
-    elapsedSec: 220,
-    nowMs: startedAt + 220_000,
+    elapsedSec: 126,
+    nowMs: startedAt + 126_000,
   }, true);
-  assert.match(keepAlive, /- ⏳ 仍在后台持续处理中（已用时 3分40秒）$/);
+  assert.match(keepAlive, /- ⏳ 仍在推进「正在导出四份打印版PDF」（已用时 2分6秒）$/);
 
   const capped = log.appendCapNotice(225);
   assert.ok(capped.startsWith(prev));
