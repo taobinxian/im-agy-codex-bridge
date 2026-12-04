@@ -303,7 +303,9 @@ export class DingTalkBotClient implements BotMessenger {
             key: this.cardContentKey,
             content: chunk,
             isFinalize: !isStreamingProgress,
-            isError: opts?.template === 'red',
+            // Blank DingTalk AI Card templates omit components in 失败 (flowStatus=5).
+            // Finalize in 完成 (flowStatus=3) to keep error and timeout text visible.
+            isError: false,
           }, this.fetchImpl);
           if (isStreamingProgress) this.activeCards.set(outTrackId, { chatId });
           sent.push(outTrackId);
@@ -341,7 +343,7 @@ export class DingTalkBotClient implements BotMessenger {
         key: this.cardContentKey,
         content: renderMarkdown(markdown, opts, prefix),
         isFinalize,
-        isError: opts?.template === 'red',
+        isError: false,
       }, this.fetchImpl);
       if (isFinalize) this.activeCards.delete(messageId);
       return true;

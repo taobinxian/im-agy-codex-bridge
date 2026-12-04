@@ -463,7 +463,7 @@ test('DingTalk streams initial progress and closes progress cards on error, comp
     assert.equal(await client.updateMarkdownCard(groupId, 'working', { template: 'wathet' }), true);
     const progressGuid = assertDingTalkCardStream(calls[start + 3], groupId, 'working', false);
     assert.equal(await client.updateMarkdownCard(groupId, finalContent, { template }), true);
-    const finalGuid = assertDingTalkCardStream(calls[start + 4], groupId, finalContent, true, template === 'red');
+    const finalGuid = assertDingTalkCardStream(calls[start + 4], groupId, finalContent, true, false);
     assert.equal(new Set([initialGuid, progressGuid, finalGuid]).size, 3);
     assert.equal(await client.updateMarkdownCard(groupId, 'closed'), false);
     assert.equal(calls.length, start + 5);
@@ -508,7 +508,7 @@ test('DingTalk finalizes one-shot cards immediately and splits long replies into
     });
     assert.equal(card.outTrackId, outTrackId);
     assertDingTalkCardStarted(update, outTrackId);
-    assertDingTalkCardStream(finalize, outTrackId, content, true, outTrackId === errorId);
+    assertDingTalkCardStream(finalize, outTrackId, content, true, false);
     assert.equal(await client.updateMarkdownCard(outTrackId, 'closed'), false);
   }
   assert.equal(calls.length, 1 + cards.length * 3);
