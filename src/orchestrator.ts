@@ -603,7 +603,6 @@ export class Orchestrator {
     this.activeControllers.set(activeKey, controller);
 
     const session = this.stateStore.getSession(params.sessionKey);
-    const cwdLabel = path.basename(session.cwd) || session.cwd;
     const startedAt = Date.now();
 
     let reactionId: string | undefined;
@@ -667,7 +666,7 @@ export class Orchestrator {
       }
       const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
       const body = renderLiveBody();
-      const footer = `⏱️ 已耗时 ${elapsedSec}s · cwd: \`${cwdLabel}\` · 发送 \`/stop\` 可中断`;
+      const footer = `⏱️ 已耗时 ${elapsedSec}s · 发送 \`/stop\` 可中断`;
       lastPatchAt = Date.now();
       patchPending = false;
 
@@ -800,7 +799,7 @@ export class Orchestrator {
         try {
           const initIds = await bot.sendMarkdownCard(params.chatId, '⏳ 正在思考与准备执行...', {
             replyToMessageId: params.replyToMessageId,
-            footer: `⏱️ 已耗时 0s · cwd: \`${cwdLabel}\` · 发送 \`/stop\` 可中断`,
+            footer: '⏱️ 已耗时 0s · 发送 `/stop` 可中断',
             template: 'wathet',
           });
           this.markSentMessageIds(initIds);
@@ -871,7 +870,7 @@ export class Orchestrator {
         ? bot.formatAtMentions(displayMarkdown, replacements)
         : formatFeishuCardAtMentions(displayMarkdown, replacements);
       const chunks = chunkMessage(formattedMarkdown, maxChunkChars);
-      const footer = `✅ 完成 · 耗时 ${elapsedSec}s · cwd: \`${cwdLabel}\``;
+      const footer = `✅ 完成 · 耗时 ${elapsedSec}s`;
 
       const sentIds: string[] = [];
       const shouldSendFreshFinal = Boolean(
@@ -910,7 +909,7 @@ export class Orchestrator {
         if (supportsCardEdit && progressMsgId) {
           void bot
             .updateMarkdownCard(progressMsgId, '✅ 执行完成，完整结果已发送至下方新消息。', {
-              footer: `⏱️ 耗时 ${elapsedSec}s · cwd: \`${cwdLabel}\``,
+              footer: `⏱️ 耗时 ${elapsedSec}s`,
               template: 'green',
             })
             .catch(() => undefined);

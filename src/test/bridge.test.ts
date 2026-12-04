@@ -229,7 +229,7 @@ function createTestConfig(tmpDir: string, maxBotHops = 2): AppConfig {
 }
 
 class MockBotMessenger implements BotMessenger {
-  readonly sent: Array<{ chatId: string; text: string; replyTo?: string; id: string }> = [];
+  readonly sent: Array<{ chatId: string; text: string; replyTo?: string; id: string; footer?: string }> = [];
   readonly patches: Array<{ messageId: string; markdown: string; opts?: MarkdownCardOptions }> = [];
   readonly uploadedFiles: Array<{ chatId: string; rawPath: string; replyTo?: string }> = [];
   patchShouldFail = false;
@@ -263,7 +263,7 @@ class MockBotMessenger implements BotMessenger {
   ): Promise<string[]> {
     this.seq += 1;
     const id = `om_${this.id}_${this.seq}`;
-    this.sent.push({ chatId, text: markdown, replyTo: opts?.replyToMessageId, id });
+    this.sent.push({ chatId, text: markdown, replyTo: opts?.replyToMessageId, id, footer: opts?.footer });
     return [id];
   }
 
@@ -854,11 +854,16 @@ test('Orchestrator caps intermediate patches and falls back to sendMarkdownCard 
 
     // 2 intermediate patches + 1 cap-notice patch + 1 failed final patch attempt = 4 patches total
     assert.equal(agyBot.patches.length, 4);
+    for (const patch of agyBot.patches.slice(0, 2)) {
+      assert.match(patch.opts?.footer ?? '', /^⏱️ 已耗时 \d+s · 发送 `\/stop` 可中断$/);
+    }
     assert.ok(agyBot.patches.some((p) => p.opts?.footer?.includes('任务仍在后台执行')));
     // Initial progress card + fallback new final card = 2 sent messages
     assert.equal(agyBot.sent.length, 2);
+    assert.equal(agyBot.sent[0].footer, '⏱️ 已耗时 0s · 发送 `/stop` 可中断');
     assert.ok(agyBot.sent[1].text.includes('最终完整答复内容'));
     assert.equal(agyBot.sent[1].replyTo, 'om_patch_fb_1');
+    assert.match(agyBot.sent[1].footer ?? '', /^✅ 完成 · 耗时 \d+s$/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -915,7 +920,9 @@ test('Orchestrator sends a fresh final notification card when elapsed >= finalNe
 
     assert.equal(agyBot.sent.length, 2);
     assert.ok(agyBot.sent[1].text.includes('长任务最终结论'));
-    assert.ok(agyBot.patches.some((p) => p.markdown.includes('完整结果已发送至下方新消息')));
+    assert.match(agyBot.sent[1].footer ?? '', /^✅ 完成 · 耗时 \d+s$/);
+    const archivedProgress = agyBot.patches.find((p) => p.markdown.includes('完整结果已发送至下方新消息'));
+    assert.match(archivedProgress?.opts?.footer ?? '', /^⏱️ 耗时 \d+s$/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
