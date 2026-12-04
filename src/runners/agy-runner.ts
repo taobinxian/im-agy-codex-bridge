@@ -93,11 +93,11 @@ export class AgyStreamAccumulator {
         if (step.state === 'ACTIVE') {
           const name = step.tool_name || step.tool_info?.name || 'tool';
           onProgress?.({
-            statusLine: '正在执行工具...',
+            statusLine: '正在处理任务...',
             toolEvent: summarizeToolCall(name, step.tool_info?.parameters),
           });
         } else if (step.state === 'DONE') {
-          onProgress?.({ statusLine: '工具执行完成，继续分析中...' });
+          onProgress?.({ statusLine: '已完成当前步骤，继续推进中...' });
         }
       } else if (step.step_type === 'agent_response' && typeof step.text_delta === 'string') {
         if (
@@ -114,7 +114,7 @@ export class AgyStreamAccumulator {
         }
         this.streamedText += step.text_delta;
         onProgress?.({
-          statusLine: '正在生成回复...',
+          statusLine: '正在整理回复...',
           partialText: this.streamedText,
         });
       } else if (

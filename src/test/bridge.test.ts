@@ -28,11 +28,60 @@ import {
   type AtReplacement,
 } from '../mentions.js';
 import { Orchestrator, type AgyRunnerLike, type BotMessenger, type CodexRunnerLike } from '../orchestrator.js';
+import { describeFriendlyAction, formatElapsedDuration, renderFriendlyProgressBody } from '../progress.js';
 import { AgyStreamAccumulator } from '../runners/agy-runner.js';
 import { runChildProcess } from '../runners/process-utils.js';
 import { StateStore } from '../state.js';
 import { normalizeTelegramUpdate } from '../telegram/bot-client.js';
 import { markdownToTelegramHtml } from '../telegram/format.js';
+
+test('formatElapsedDuration rounds and formats seconds, minutes, and hours in Chinese', () => {
+  const cases = [[-5, '0秒'], [0, '0秒'], [42, '42秒'], [59.6, '1分钟'], [120, '2分钟'],
+    [93, '1分33秒'], [3600, '1小时'], [7261, '2小时1分']] as const;
+  for (const [seconds, expected] of cases) assert.equal(formatElapsedDuration(seconds), expected);
+});
+
+test('describeFriendlyAction classifies tools and shell hints without revealing their raw details', () => {
+  const cases: Array<[string, string[]]> = [
+    ['正在生成文档与页面', ['write_file (/tmp/brief.PDF)', 'apply_edits (/tmp/page.html)', 'apply_patch (/tmp/deck.pptx)']],
+    ['正在整理和编写内容', ['edit_file (/tmp/brief.md)', 'replace_file_content', 'multi_replace_file_content']],
+    ['正在查阅相关资料', ['read_file', 'view_file', 'fast_read_slices', 'fast_quick_outline', 'find_by_name',
+      'grep_search', 'list_dir', 'batch_search', 'Read file /tmp/brief.md', 'List files in /tmp', 'Search for pytest']],
+    ['正在联网检索资料', ['search_web', 'read_url_content', 'web_search']],
+    ['正在跟进后台制作进度', ['manage_task', 'schedule']],
+    ['正在协同处理子任务', ['invoke_subagent', 'send_message']],
+    ['正在后台制作成品（较复杂，可能需要几分钟）', ['run_command (acpx codex exec)']],
+    ['正在读取或同步钉钉信息', ['run_command (dws doc read_file /tmp/notes)', 'Run command: dingtalk sync']],
+    ['正在自查与验证成品效果', ['run_command (pytest /tmp/test_report.py)', 'run_checks (vitest)', 'npm test', 'Run `playwright screenshot`']],
+    ['正在排版并导出文件', ['run_command (pandoc /tmp/draft.md -o /tmp/out.pdf)', '/bin/zsh -lc "soffice /tmp/draft.docx"']],
+    ['正在处理本地文件与任务', ['run_command (git status /tmp/repo)', 'exec_command (ls /tmp/repo)']],
+    ['正在处理任务细节', ['unknown_tool (/tmp/read_file.pdf)', 'unknown_tool (pytest)']],
+  ];
+  for (const [expected, events] of cases) {
+    for (const event of events) assert.equal(describeFriendlyAction(event), expected, event);
+  }
+});
+
+test('renderFriendlyProgressBody keeps the three most recent distinct phases and reassures after 90 seconds', () => {
+  const opts = {
+    statusLine: '正在处理任务...',
+    toolEvents: ['schedule', 'read_file', 'view_file', 'web_search', 'edit_file', 'grep_search'],
+    partialText: '', elapsedSec: 90, livePreviewLimit: 5,
+  };
+  const expected = [
+    '⏳ 正在查阅相关资料...',
+    '**当前进展**\n- 正在联网检索资料\n- 正在整理和编写内容\n- 正在查阅相关资料',
+  ].join('\n\n');
+  assert.equal(renderFriendlyProgressBody({ ...opts, elapsedSec: 89 }), expected);
+  assert.equal(renderFriendlyProgressBody(opts),
+    `${expected}\n\n> 任务较复杂，正在后台持续处理中，做好后会直接发消息通知你，可以先忙别的。`);
+  assert.equal(renderFriendlyProgressBody({ ...opts, elapsedSec: 1, toolEvents: [] }), '⏳ 正在处理任务...');
+  assert.equal(renderFriendlyProgressBody({ ...opts, elapsedSec: 1, toolEvents: ['run_command (codex)'] }),
+    '⏳ 正在后台制作成品（较复杂，可能需要几分钟）');
+  assert.equal(renderFriendlyProgressBody({ ...opts, partialText: '  这是最终回复内容  ' }),
+    '> ✍️ 正在整理最终回复...\n\n...(前文已省略)...\n终回复内容 ▌');
+  assert.equal(renderFriendlyProgressBody({ ...opts, partialText: '  短回复  ' }), '> ✍️ 正在整理最终回复...\n\n短回复 ▌');
+});
 
 test('extractAtUserDirectives removes only prose directives and keeps the first non-empty name for each staff ID', () => {
   const example = '示例 `[AT_ALL]`\n```text\n[AT_USER:example:示例]\n\n\n```';
@@ -593,7 +642,7 @@ test('markdownToTelegramHtml converts Markdown safely without corrupting code bl
     '```',
   ].join('\n');
 
-  const html = markdownToTelegramHtml(md, { title: '🤖 进度', footer: '耗时 3s' });
+  const html = markdownToTelegramHtml(md, { title: '🤖 进度', footer: '用时 3秒' });
   assert.ok(html.includes('<b>🤖 进度</b>'));
   assert.ok(html.includes('<b>执行结果</b>'));
   assert.ok(html.includes('<blockquote>状态正常 &lt;ok&gt;</blockquote>'));
@@ -601,7 +650,7 @@ test('markdownToTelegramHtml converts Markdown safely without corrupting code bl
   assert.ok(html.includes('<a href="https://example.com/docs?a=1&amp;b=2">文档</a>'));
   assert.ok(html.includes('<code>x &lt; y</code>'));
   assert.ok(html.includes('<pre><code>const msg = "<b>raw</b> &amp; @Codex";</code></pre>'.replace(/<b>/g, '&lt;b&gt;').replace(/<\/b>/g, '&lt;/b&gt;')));
-  assert.ok(html.includes('<i>耗时 3s</i>'));
+  assert.ok(html.includes('<i>用时 3秒</i>'));
 });
 
 test('normalizeTelegramUpdate handles DM, group @mention, reply-to-bot, forum threads, and ignores bots', () => {
@@ -791,6 +840,7 @@ test('loadConfig validates Feishu-only, Telegram-only, dual-channel, and rejects
     'TELEGRAM_AGY_BOT_TOKEN',
     'TELEGRAM_CODEX_BOT_TOKEN',
     'TELEGRAM_PROXY_URL',
+    'PROGRESS_STYLE',
   ] as const;
   const saved = new Map<string, string | undefined>(keys.map((k) => [k, process.env[k]]));
 
@@ -808,6 +858,11 @@ test('loadConfig validates Feishu-only, Telegram-only, dual-channel, and rejects
     assert.equal(tgOnly.feishuEnabled, false);
     assert.equal(tgOnly.telegramEnabled, true);
     assert.equal(tgOnly.telegram?.proxyUrl, 'http://127.0.0.1:1082');
+    assert.equal(tgOnly.progressStyle, 'friendly');
+    process.env.PROGRESS_STYLE = ' TeChNiCaL ';
+    assert.equal(loadConfig({ envFile: '/nonexistent/.env' }).progressStyle, 'technical');
+    process.env.PROGRESS_STYLE = 'unknown';
+    assert.equal(loadConfig({ envFile: '/nonexistent/.env' }).progressStyle, 'friendly');
 
     process.env.AGY_FEISHU_APP_ID = 'cli_1';
     process.env.AGY_FEISHU_APP_SECRET = 'sec_1';
@@ -883,15 +938,16 @@ test('Orchestrator caps intermediate patches and falls back to sendMarkdownCard 
     // 2 intermediate patches + 1 cap-notice patch + 1 failed final patch attempt = 4 patches total
     assert.equal(agyBot.patches.length, 4);
     for (const patch of agyBot.patches.slice(0, 2)) {
-      assert.match(patch.opts?.footer ?? '', /^⏱️ 已耗时 \d+s · 发送 `\/stop` 可中断$/);
+      assert.match(patch.opts?.footer ?? '', /^⏱️ 已用时 \d+秒 · 发送 `\/stop` 可取消$/);
     }
-    assert.ok(agyBot.patches.some((p) => p.opts?.footer?.includes('任务仍在后台执行')));
+    assert.ok(agyBot.patches.some((p) => p.opts?.footer?.includes('任务仍在后台处理中，完成后将发新消息通知')));
     // Initial progress card + fallback new final card = 2 sent messages
     assert.equal(agyBot.sent.length, 2);
-    assert.equal(agyBot.sent[0].footer, '⏱️ 已耗时 0s · 发送 `/stop` 可中断');
+    assert.equal(agyBot.sent[0].text, '⏳ 已收到，正在思考和准备处理...');
+    assert.equal(agyBot.sent[0].footer, '⏱️ 已用时 0秒 · 发送 `/stop` 可取消');
     assert.ok(agyBot.sent[1].text.includes('最终完整答复内容'));
     assert.equal(agyBot.sent[1].replyTo, 'om_patch_fb_1');
-    assert.match(agyBot.sent[1].footer ?? '', /^✅ 完成 · 耗时 \d+s$/);
+    assert.match(agyBot.sent[1].footer ?? '', /^✅ 完成 · 用时 \d+秒$/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -948,9 +1004,9 @@ test('Orchestrator sends a fresh final notification card when elapsed >= finalNe
 
     assert.equal(agyBot.sent.length, 2);
     assert.ok(agyBot.sent[1].text.includes('长任务最终结论'));
-    assert.match(agyBot.sent[1].footer ?? '', /^✅ 完成 · 耗时 \d+s$/);
+    assert.match(agyBot.sent[1].footer ?? '', /^✅ 完成 · 用时 \d+秒$/);
     const archivedProgress = agyBot.patches.find((p) => p.markdown.includes('完整结果已发送至下方新消息'));
-    assert.match(archivedProgress?.opts?.footer ?? '', /^⏱️ 耗时 \d+s$/);
+    assert.match(archivedProgress?.opts?.footer ?? '', /^⏱️ 用时 \d+秒$/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -1053,9 +1109,9 @@ test('AgyStreamAccumulator separates multi-turn agent responses by step_index an
 
   assert.equal(acc.streamedText, '第一段分析\n\n第二段结论');
   assert.ok(updates.some((u) => u.statusLine === '正在思考与规划...'));
-  assert.ok(updates.some((u) => u.statusLine === '正在执行工具...' && u.toolEvent === 'read_file'));
-  assert.ok(updates.some((u) => u.statusLine === '工具执行完成，继续分析中...'));
-  assert.ok(updates.some((u) => u.statusLine === '正在生成回复...'));
+  assert.ok(updates.some((u) => u.statusLine === '正在处理任务...' && u.toolEvent === 'read_file'));
+  assert.ok(updates.some((u) => u.statusLine === '已完成当前步骤，继续推进中...'));
+  assert.ok(updates.some((u) => u.statusLine === '正在整理回复...'));
 });
 
 test('isTransientFeishuNetworkError classifies transient TLS/socket/5xx errors vs permanent 4xx errors', () => {
@@ -1167,7 +1223,7 @@ test('Orchestrator rotates to a fresh progress card when maxProgressPatches is r
     assert.notEqual(firstCardId, secondCardId);
     assert.ok(
       agyBot.patches.some(
-        (p) => p.messageId === firstCardId && p.opts?.footer?.includes('最新实时进度见下方续卡'),
+        (p) => p.messageId === firstCardId && /^📌 前 \d+秒 进度已归档，最新实时进度见下方续卡$/.test(p.opts?.footer ?? ''),
       ),
     );
     assert.ok(
@@ -1180,8 +1236,10 @@ test('Orchestrator rotates to a fresh progress card when maxProgressPatches is r
   }
 });
 
-test('Orchestrator includes live running task summary in queued notice card', async () => {
+test('Orchestrator shows friendly progress and queue notices by default', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-queue-live-'));
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
   try {
     const config = createTestConfig(tmpDir, 2);
     const stateStore = new StateStore(config.stateFile, tmpDir);
@@ -1198,7 +1256,8 @@ test('Orchestrator includes live running task summary in queued notice card', as
       async run(input) {
         runs += 1;
         if (runs === 1) {
-          input.onProgress?.({ statusLine: '正在执行工具...', toolEvent: 'edit_file (revise_all.py)' });
+          now += 93_000;
+          input.onProgress?.({ statusLine: '正在处理任务...', toolEvent: 'edit_file (revise_all.py)' });
           await firstDone;
           return { replyText: '第一条完成', conversationId: 'conv_q_1' };
         }
@@ -1254,13 +1313,20 @@ test('Orchestrator includes live running task summary in queued notice card', as
     });
     await flushMicrotasks(10);
 
-    const queueCard = agyBot.sent.find((m) => m.text.includes('前面有 **1** 个任务执行中'));
-    assert.ok(queueCard);
-    assert.ok(queueCard.text.includes('当前任务进展'));
-    assert.ok(queueCard.text.includes('edit_file (revise_all.py)'));
-
+    const livePatch = agyBot.patches[0];
     releaseFirst();
     await flushMicrotasks();
+
+    assert.match(livePatch.markdown, /^⏳ 正在整理和编写内容\.\.\./);
+    assert.match(livePatch.markdown, /任务较复杂/);
+    assert.doesNotMatch(livePatch.markdown, /edit_file|revise_all\.py|🔧/);
+    assert.equal(livePatch.opts?.footer, '⏱️ 已用时 1分33秒 · 发送 `/stop` 可取消');
+
+    const queueCard = agyBot.sent.find((m) => m.text.includes('前面有 **1** 个任务执行中'));
+    assert.ok(queueCard);
+    assert.match(queueCard.text, /已为你排队（发送 `\/stop` 可取消当前任务）/);
+    assert.match(queueCard.text, /当前任务进展：已用时 1分33秒.*正在整理和编写内容/);
+    assert.doesNotMatch(queueCard.text, /最近工具|edit_file|revise_all\.py/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

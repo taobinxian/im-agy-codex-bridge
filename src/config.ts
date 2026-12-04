@@ -10,6 +10,7 @@ export type FeishuDomain = 'feishu' | 'lark';
 export type SessionScope = 'chat' | 'thread';
 export type CodexPermissionMode = 'approve-all' | 'approve-reads';
 export type AgyMode = 'auto' | 'accept-edits' | 'plan';
+export type ProgressStyle = 'friendly' | 'technical';
 
 export interface BotAppConfig {
   id: BotId;
@@ -133,6 +134,7 @@ export interface AppConfig {
   codexReasoningEffort?: string;
   codexPermissions: CodexPermissionMode;
   sessionScope: SessionScope;
+  progressStyle?: ProgressStyle;
   taskTimeoutSec: number;
   idleTimeoutSec: number;
   maxBotHops: number;
@@ -531,6 +533,7 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     codexReasoningEffort: process.env.CODEX_REASONING_EFFORT?.trim() || undefined,
     codexPermissions,
     sessionScope,
+    progressStyle: process.env.PROGRESS_STYLE?.trim().toLowerCase() === 'technical' ? 'technical' : 'friendly',
     taskTimeoutSec: parseNonNegativeInt(process.env.TASK_TIMEOUT_SEC, 0),
     idleTimeoutSec: parsePositiveInt(process.env.IDLE_TIMEOUT_SEC, 900),
     maxBotHops: parsePositiveInt(process.env.MAX_BOT_HOPS, 6),

@@ -360,6 +360,35 @@ async function eventually(condition: () => boolean): Promise<void> {
   assert.fail('Timed out waiting for the WeCom turn');
 }
 
+test('WeCom preserves raw tool details when PROGRESS_STYLE=technical', async (t) => {
+  const { dir, envFile } = configEnv(t, { ...agyEnv, PROGRESS_STYLE: 'technical' });
+  const config = loadConfig({ envFile, requireChannel: 'wecom' });
+  const ws = mockWeCom();
+  const transport = new WeComBotClient(agyConfig, ws);
+  t.after(() => transport.stop());
+  const stateStore = new StateStore(config.stateFile, dir);
+  const toolEvent = 'run_command (npm test /tmp/report)';
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const orchestrator = new Orchestrator({
+    config, stateStore, agyBot: transport, codexBot: transport, singleBotMode: true,
+    finalNewMessageAfterSec: 0,
+    agyRunner: { async run(input) {
+      now += 93_000;
+      input.onProgress?.({ statusLine: '正在处理任务...', toolEvent });
+      await eventually(() => ws.calls.progress.length === 1);
+      return { replyText: '检查完成' };
+    } },
+  });
+  await transport.start((msg) => orchestrator.handleIncomingMessage(msg));
+  ws.emit(frame({ text: { content: '@Antigravity run tests' } }));
+  await eventually(() => stateStore.getSession('wc:group').recentMessages.length === 2);
+  assert.match(String(ws.calls.reply[0]?.[2]), /⏳ 已收到，正在思考和准备处理\.\.\.[\s\S]*已用时 0秒/);
+  assert.equal(ws.calls.progress[0]?.[2],
+    `> 正在处理任务...\n\n**执行步骤**\n- 🔧 \`${toolEvent}\`\n\n⏱️ 已用时 1分33秒 · 发送 \`/stop\` 可取消`);
+  assert.equal(ws.calls.reply.at(-1)?.[2], '检查完成\n\n✅ 完成 · 用时 1分33秒');
+});
+
 async function orchestrate(t: TestContext, vars: Record<string, string>) {
   const { dir, envFile } = configEnv(t, vars);
   const config = loadConfig({ envFile, requireChannel: 'wecom' });

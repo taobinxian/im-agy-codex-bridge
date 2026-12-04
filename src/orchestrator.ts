@@ -8,7 +8,7 @@ import type {
   SendLocalFileResult,
   SendMarkdownCardOptions,
 } from './channels/types.js';
-import type { AppConfig, BotId } from './config.js';
+import type { AppConfig, BotId, ProgressStyle } from './config.js';
 import {
   chunkMessage,
   extractAtUserDirectives,
@@ -19,6 +19,7 @@ import {
   type AtReplacement,
   type PeerTarget,
 } from './mentions.js';
+import { describeFriendlyAction, formatElapsedDuration, renderFriendlyProgressBody } from './progress.js';
 import { AgyRunner, type AgyRunInput, type AgyRunResult } from './runners/agy-runner.js';
 import { buildCodexSessionName, CodexRunner, type CodexRunInput, type CodexRunResult } from './runners/codex-runner.js';
 import type { RunnerProgress } from './runners/process-utils.js';
@@ -97,6 +98,7 @@ export class Orchestrator {
   private readonly listProjects: () => Promise<string[]>;
   private readonly dedupTtlMs: number;
   private readonly progressPatchIntervalMs: number;
+  private readonly progressStyle: ProgressStyle;
   private readonly maxProgressPatches: number;
   private readonly maxProgressCards: number;
   private readonly finalNewMessageAfterSec: number;
@@ -110,6 +112,7 @@ export class Orchestrator {
 
   constructor(deps: OrchestratorDeps) {
     this.config = deps.config;
+    this.progressStyle = this.config.progressStyle ?? 'friendly';
     this.channel = deps.agyBot.channel ?? deps.codexBot.channel ?? 'feishu';
     this.singleBotMode = Boolean(deps.singleBotMode);
     this.defaultBotId = deps.defaultBotId ?? 'agy';
@@ -546,12 +549,14 @@ export class Orchestrator {
     for (const turn of this.activeTurns.values()) {
       if (turn.queueKey === queueKey) {
         const elapsedSec = Math.max(1, Math.round((Date.now() - turn.startedAt) / 1000));
-        const parts = [`已耗时 ${elapsedSec}s`];
+        const parts = [`已用时 ${formatElapsedDuration(elapsedSec)}`];
         if (turn.statusLine) {
           parts.push(turn.statusLine);
         }
         if (turn.lastToolEvent) {
-          parts.push(`最近工具 \`${turn.lastToolEvent}\``);
+          parts.push(this.progressStyle === 'friendly'
+            ? describeFriendlyAction(turn.lastToolEvent)
+            : `最近工具 \`${turn.lastToolEvent}\``);
         }
         return parts.join(' · ');
       }
@@ -568,7 +573,7 @@ export class Orchestrator {
       const bot = this.bots[params.targetBot];
       const liveSummary = this.formatActiveTurnSummary(queueKey);
       const queueLines = [
-        `⏳ 已收到，前面有 **${ahead}** 个任务执行中，已为你排队（发送 \`/stop\` 可中断当前任务）。`,
+        `⏳ 已收到，前面有 **${ahead}** 个任务执行中，已为你排队（发送 \`/stop\` 可取消当前任务）。`,
       ];
       if (liveSummary) {
         queueLines.push(`> 当前任务进展：${liveSummary}`);
@@ -634,7 +639,12 @@ export class Orchestrator {
     const maxChunkChars = bot.maxChunkChars ?? 9000;
     const livePreviewLimit = Math.min(MAX_STREAM_PREVIEW_CHARS, Math.max(1200, maxChunkChars - 450));
 
-    const renderLiveBody = (): string => {
+    const renderLiveBody = (elapsedSec: number): string => {
+      const cleanPartial = extractAtUserDirectives(partialText, true).cleanedText;
+      if (this.progressStyle === 'friendly') {
+        return renderFriendlyProgressBody({ statusLine, toolEvents, partialText: cleanPartial, elapsedSec, livePreviewLimit });
+      }
+
       const parts: string[] = [];
       if (statusLine) {
         parts.push(`> ${statusLine}`);
@@ -646,7 +656,6 @@ export class Orchestrator {
           .join('\n');
         parts.push(`**执行步骤**\n${recentTools}`);
       }
-      const cleanPartial = extractAtUserDirectives(partialText, true).cleanedText;
       if (cleanPartial) {
         const preview =
           cleanPartial.length > livePreviewLimit
@@ -664,8 +673,9 @@ export class Orchestrator {
         return;
       }
       const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
-      const body = renderLiveBody();
-      const footer = `⏱️ 已耗时 ${elapsedSec}s · 发送 \`/stop\` 可中断`;
+      const body = renderLiveBody(elapsedSec);
+      const duration = formatElapsedDuration(elapsedSec);
+      const footer = `⏱️ 已用时 ${duration} · 发送 \`/stop\` 可取消`;
       lastPatchAt = Date.now();
       patchPending = false;
 
@@ -678,7 +688,7 @@ export class Orchestrator {
               if (finished) return;
               await bot
                 .updateMarkdownCard(oldId, body, {
-                  footer: `📌 前 ${elapsedSec}s 进度已归档，最新实时进度见下方续卡`,
+                  footer: `📌 前 ${duration} 进度已归档，最新实时进度见下方续卡`,
                   template: 'grey',
                 })
                 .catch(() => false);
@@ -715,7 +725,7 @@ export class Orchestrator {
             .then(async () => {
               if (finished) return;
               await bot.updateMarkdownCard(targetId, body, {
-                footer: `⏱️ 已耗时 ${elapsedSec}s · 任务仍在后台执行${this.channel === 'wecom' ? '' : '，完成后将发新消息通知'} · 发送 \`/stop\` 可中断`,
+                footer: `⏱️ 已用时 ${duration} · 任务仍在后台处理中${this.channel === 'wecom' ? '' : '，完成后将发新消息通知'} · 发送 \`/stop\` 可取消`,
                 template: 'wathet',
               });
             })
@@ -796,9 +806,9 @@ export class Orchestrator {
       if (this.shuttingDown) return;
       if (!suppressInitialProgress) {
         try {
-          const initIds = await bot.sendMarkdownCard(params.chatId, '⏳ 正在思考与准备执行...', {
+          const initIds = await bot.sendMarkdownCard(params.chatId, '⏳ 已收到，正在思考和准备处理...', {
             replyToMessageId: params.replyToMessageId,
-            footer: '⏱️ 已耗时 0s · 发送 `/stop` 可中断',
+            footer: `⏱️ 已用时 ${formatElapsedDuration(0)} · 发送 \`/stop\` 可取消`,
             template: 'wathet',
           });
           this.markSentMessageIds(initIds);
@@ -876,7 +886,8 @@ export class Orchestrator {
         ? bot.formatAtMentions(displayMarkdown, replacements)
         : formatFeishuCardAtMentions(displayMarkdown, replacements);
       const chunks = chunkMessage(formattedMarkdown, maxChunkChars);
-      const footer = `✅ 完成 · 耗时 ${elapsedSec}s`;
+      const duration = formatElapsedDuration(elapsedSec);
+      const footer = `✅ 完成 · 用时 ${duration}`;
 
       const sentIds: string[] = [];
       const shouldSendFreshFinal = Boolean(
@@ -915,7 +926,7 @@ export class Orchestrator {
         if (supportsCardEdit && progressMsgId) {
           void bot
             .updateMarkdownCard(progressMsgId, '✅ 执行完成，完整结果已发送至下方新消息。', {
-              footer: `⏱️ 耗时 ${elapsedSec}s`,
+              footer: `⏱️ 用时 ${duration}`,
               template: 'green',
             })
             .catch(() => undefined);
@@ -1004,7 +1015,7 @@ export class Orchestrator {
       const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
       const msgText = err instanceof Error ? err.message : String(err);
       const errCardText = `❌ **${bot.displayName} 执行出错**：\n\n\`\`\`text\n${msgText}\n\`\`\``;
-      const errFooter = `❌ 失败 · 耗时 ${elapsedSec}s`;
+      const errFooter = `❌ 失败 · 用时 ${formatElapsedDuration(elapsedSec)}`;
 
       const patchedErr = supportsCardEdit && progressMsgId
         ? await bot.updateMarkdownCard(progressMsgId, errCardText, {
@@ -1055,7 +1066,7 @@ export class Orchestrator {
       turns.map(async (turn) => {
         const elapsedSec = Math.max(1, Math.round((Date.now() - turn.startedAt) / 1000));
         const noticeText = `⚠️ ${reason}`;
-        const noticeFooter = `⏹️ 已中断 · 已耗时 ${elapsedSec}s`;
+        const noticeFooter = `⏹️ 已中断 · 已用时 ${formatElapsedDuration(elapsedSec)}`;
         const task = (async () => {
           const patched = turn.bot.supportsCardEdit !== false && turn.progressMsgId
             ? await turn.bot.updateMarkdownCard(turn.progressMsgId, noticeText, {
