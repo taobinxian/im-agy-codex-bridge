@@ -69,6 +69,7 @@ interface BotTurnParams {
   sessionKey: string;
   chatId: string;
   chatType: 'p2p' | 'group';
+  orgCorpId?: string;
   prompt: string;
   senderName: string;
   senderUserId?: string;
@@ -347,6 +348,7 @@ export class Orchestrator {
       sessionKey,
       chatId: msg.chatId,
       chatType: msg.chatType,
+      orgCorpId: msg.orgCorpId,
       prompt,
       senderName: activeSenderName,
       senderUserId: msg.senderUserId,
@@ -820,6 +822,7 @@ export class Orchestrator {
           senderRole: params.senderRole === 'codex' ? 'codex' : 'user',
           channel: this.channel,
           chatType: params.chatType,
+          orgCorpId: params.orgCorpId,
           disableRelay: this.disableRelay,
           conversationId: session.agyConversationId,
           recentMessages: session.recentMessages,
@@ -842,6 +845,7 @@ export class Orchestrator {
           senderRole: params.senderRole === 'agy' ? 'agy' : 'user',
           channel: this.channel,
           chatType: params.chatType,
+          orgCorpId: params.orgCorpId,
           disableRelay: this.disableRelay,
           recentMessages: session.recentMessages,
           signal: controller.signal,
@@ -980,6 +984,7 @@ export class Orchestrator {
           sessionKey: params.sessionKey,
           chatId: params.chatId,
           chatType: params.chatType,
+          orgCorpId: params.orgCorpId,
           prompt: relayTask,
           senderName: bot.displayName,
           senderRole: params.targetBot,

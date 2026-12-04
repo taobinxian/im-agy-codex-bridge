@@ -15,6 +15,7 @@ export interface IncomingMessage {
   messageId: string;
   chatId: string;
   chatType: 'p2p' | 'group';
+  orgCorpId?: string;
   rootId?: string;
   parentId?: string;
   threadId?: string;

@@ -22,7 +22,9 @@ export interface DingTalkRobotPayload {
   senderStaffId?: string;
   senderId?: string;
   senderNick?: string;
+  senderCorpId?: string;
   chatbotUserId?: string;
+  chatbotCorpId?: string;
   atUsers?: Array<{ dingtalkId?: string; staffId?: string }>;
   isInAtList?: boolean;
   sessionWebhook?: string;
@@ -59,6 +61,7 @@ export function normalizeDingTalkRobotMessage(
     chatId: raw.conversationId,
     messageId: raw.msgId,
     chatType,
+    orgCorpId: raw.senderCorpId?.trim() || raw.chatbotCorpId?.trim() || undefined,
     senderUserId,
     senderOpenId: senderUserId,
     senderUnionId: raw.senderId,

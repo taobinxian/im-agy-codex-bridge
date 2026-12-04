@@ -195,6 +195,7 @@ const dingInboundMentions = {
 test('DingTalk normalizes mentioned group text, direct rich text and audio recognition', () => {
   assert.deepEqual(normalizeDingTalkRobotMessage(dingGroup, 'agy', dingBot.name), {
     channel: 'dingtalk', botId: 'agy', chatId: 'group-id', messageId: 'msg-id', chatType: 'group',
+    orgCorpId: undefined,
     senderUserId: 'staff-id', senderOpenId: 'staff-id', senderUnionId: 'union-id',
     senderDisplayName: 'Alice', senderType: 'user', messageType: 'text', text: '任务',
     mentionedSelf: true, mentions: [],
@@ -210,6 +211,36 @@ test('DingTalk normalizes mentioned group text, direct rich text and audio recog
   assert.equal(audio?.text, 'speech');
   assert.equal(normalizeDingTalkRobotMessage({ ...dingGroup, msgtype: 'picture' }, 'agy', dingBot.name), null);
   assert.equal(normalizeDingTalkRobotMessage({ ...dingGroup, conversationType: 'unknown' }, 'agy', dingBot.name), null);
+});
+
+test('DingTalk prefers the trimmed sender corpId and falls back to the trimmed chatbot corpId', () => {
+  const chatbot = { ...dingGroup, chatbotCorpId: ' ding-bot ' };
+  const sender = { ...chatbot, senderCorpId: ' ding-sender ' };
+  const blankSender = { ...chatbot, senderCorpId: ' ' };
+  const blankBoth = { ...blankSender, chatbotCorpId: ' ' };
+  assert.equal(normalizeDingTalkRobotMessage(sender, 'agy', dingBot.name)?.orgCorpId, 'ding-sender');
+  assert.equal(normalizeDingTalkRobotMessage(chatbot, 'agy', dingBot.name)?.orgCorpId, 'ding-bot');
+  assert.equal(normalizeDingTalkRobotMessage(blankSender, 'agy', dingBot.name)?.orgCorpId, 'ding-bot');
+  assert.equal(normalizeDingTalkRobotMessage(blankBoth, 'agy', dingBot.name)?.orgCorpId, undefined);
+});
+
+test('DingTalk bot prompts guide dws to the inbound organization when its corpId is known', (t) => {
+  configEnv(t, { DINGTALK_AGY_CLIENT_ID: 'app-agy', DINGTALK_AGY_CLIENT_SECRET: 'synthetic' });
+  const config = loadTestConfig('dingtalk');
+  const input = {
+    channel: 'dingtalk' as const, prompt: '查日程', cwd: '/tmp', sessionKey: 'dt:chat-id', epoch: 0,
+    senderRole: 'user' as const, senderName: 'Alice', recentMessages: [],
+  };
+  const withOrganization = { ...input, orgCorpId: 'ding-sender' };
+  for (const buildPrompt of [buildAgyPrompt, buildCodexPrompt]) {
+    for (const chatType of ['group', 'p2p'] as const) {
+      const prompt = buildPrompt({ ...withOrganization, chatType }, config);
+      assert.match(prompt, /^当前钉钉组织 corpId: ding-sender$/m);
+      assert.match(prompt, /`dws --profile ding-sender \.\.\.`/);
+      assert.doesNotMatch(buildPrompt({ ...input, chatType }, config), /当前钉钉组织 corpId:|dws --profile/);
+    }
+    assert.doesNotMatch(buildPrompt({ ...withOrganization, channel: 'feishu' }, config), /当前钉钉组织 corpId:|dws --profile/);
+  }
 });
 
 test('DingTalk exposes only human staff IDs in group mentions and bot prompts', (t) => {
@@ -839,7 +870,7 @@ test('compiled QR login renders terminal QR and follows redirect, verification a
   assert.ok(logged.mock.calls.every((call) => !String(call.arguments[0]).includes('paired-test-token')));
 });
 
-test('DingTalk relays group work locally using the peer bot robot code and keeps channel sessions isolated', async (t) => {
+test('DingTalk relays group work with the peer bot robot code and inbound corpId and keeps channel sessions isolated', async (t) => {
   const dir = configEnv(t, {
     DINGTALK_AGY_CLIENT_ID: 'agy-client', DINGTALK_AGY_CLIENT_SECRET: 'synthetic',
     DINGTALK_CODEX_CLIENT_ID: 'codex-client', DINGTALK_CODEX_CLIENT_SECRET: 'synthetic',
@@ -863,13 +894,13 @@ test('DingTalk relays group work locally using the peer bot robot code and keeps
   const orchestrator = new Orchestrator({
     config, stateStore, agyBot, codexBot,
     agyRunner: { async run(input) {
-      runs.push(`agy:${input.channel}:${input.prompt}`);
+      runs.push(`agy:${input.channel}:${input.orgCorpId}:${input.prompt}`);
       assert.match(buildAgyPrompt(input, config), /钉钉.*\n[\s\S]*@Engineer/);
       return { replyText: '@Codex implement the task' };
     } },
     codexRunner: {
       async run(input) {
-        runs.push(`codex:${input.sessionKey}:${input.senderRole}:${input.prompt}`);
+        runs.push(`codex:${input.sessionKey}:${input.senderRole}:${input.orgCorpId}:${input.prompt}`);
         assert.match(buildCodexPrompt(input, config), /你的身份: Engineer/);
         return { replyText: 'Implemented', sessionName: 'dt-session' };
       },
@@ -880,10 +911,11 @@ test('DingTalk relays group work locally using the peer bot robot code and keeps
   await codexBot.start((msg) => orchestrator.handleIncomingMessage(msg));
   agyStream.emit({ ...dingGroup, msgId: 'wrong-chat', conversationId: 'other-group' });
   agyStream.emit({ ...dingGroup, msgId: 'wrong-user', senderStaffId: 'outside' });
-  agyStream.emit({ ...dingGroup, text: { content: '@Antigravity plan' } });
-  agyStream.emit({ ...dingGroup, text: { content: '@Antigravity plan' } });
+  const task = { ...dingGroup, senderCorpId: 'ding-sender', text: { content: '@Antigravity plan' } };
+  agyStream.emit(task);
+  agyStream.emit(task);
   await eventually(() => stateStore.getSession('dt:group-id').recentMessages.length === 3);
-  assert.deepEqual(runs, ['agy:dingtalk:plan', 'codex:dt:group-id:agy:implement the task']);
+  assert.deepEqual(runs, ['agy:dingtalk:ding-sender:plan', 'codex:dt:group-id:agy:ding-sender:implement the task']);
   const openApi = calls.filter((call) => call.url.pathname === '/v1.0/robot/groupMessages/send');
   assert.deepEqual(openApi.map((call) => (call.body as { robotCode: string }).robotCode),
     ['agy-robot', 'agy-robot', 'codex-robot', 'codex-robot']);

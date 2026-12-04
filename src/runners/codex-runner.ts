@@ -15,6 +15,7 @@ export interface CodexRunInput {
   senderRole: 'user' | 'agy';
   channel?: ChannelKind;
   chatType?: 'p2p' | 'group';
+  orgCorpId?: string;
   disableRelay?: boolean;
   recentMessages: RecentMessage[];
   signal?: AbortSignal;
@@ -66,6 +67,7 @@ export function buildCodexPrompt(input: CodexRunInput, config: AppConfig): strin
   const [agyName = config.agyBot.name, codexName = config.codexBot.name] = agentNames;
   const isDm = input.chatType === 'p2p';
   const isDingTalkGroup = channel === 'dingtalk' && !isDm;
+  const orgCorpId = channel === 'dingtalk' ? input.orgCorpId : undefined;
   const senderId = isDingTalkGroup && input.senderUserId ? ` (userId: ${input.senderUserId})` : '';
   const recentBlock =
     input.recentMessages.length > 0
@@ -97,6 +99,9 @@ export function buildCodexPrompt(input: CodexRunInput, config: AppConfig): strin
         ...(isDingTalkGroup ? [
           '如需在钉钉群里真正 @ 某位同事（触发蓝字高亮和提醒），请在回复末尾单独一行输出 `[AT_USER:<userId>:<姓名>]`（或 `[AT_ALL]`）；若未知对方 userId，可先用 `dws aisearch` 或 `dws contact` 查询其企业 userId（staffId）。',
         ] : []),
+        ...(orgCorpId ? [
+          `涉及当前钉钉组织的通讯录、群消息、日程或文档操作时，如本机 dws 已登录多个组织，请优先使用 \`dws --profile ${orgCorpId} ...\` 显式指定当前组织，避免查错组织或改动默认组织。`,
+        ] : []),
       ] : [
         `[飞书展示与发文件规则]`,
         `1. 你的回复会以飞书卡片 Markdown (Card 2.0) 渲染，请直接使用标准 Markdown（标题、表格、代码块、列表）。`,
@@ -107,6 +112,7 @@ export function buildCodexPrompt(input: CodexRunInput, config: AppConfig): strin
     isDm ? `[${channelLabel}单聊任务]` : `[${channelLabel}协作群任务]`,
     `你的身份: ${codexName} (OpenAI Codex 编程执行体)`,
     `当前工作目录 (cwd): ${input.cwd}`,
+    ...(orgCorpId ? [`当前钉钉组织 corpId: ${orgCorpId}`] : []),
     `派发人: ${input.senderName}${senderId}`,
     ...(isDingTalkGroup && input.inboundMentionUserIds?.length
       ? [`[本条消息同时 @ 了以下群成员 userId: ${input.inboundMentionUserIds.join(', ')}]`] : []),
