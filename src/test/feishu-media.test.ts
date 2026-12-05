@@ -22,7 +22,7 @@ function botConfig(id: BotId = 'agy'): BotAppConfig {
 
 function tempDir(t: TestContext): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-media-test-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }));
   return dir;
 }
 
@@ -299,6 +299,7 @@ test('an unmentioned group video stays in recentMessages for the following Antig
   while (!stateStore.getSession('oc_group').recentMessages.some((message) => message.senderRole === 'agy')) {
     await delay(10, undefined, { signal: t.signal });
   }
+  await stateStore.save();
 });
 
 type FileUpload = NonNullable<Parameters<BotClient['client']['im']['v1']['file']['create']>[0]>['data'];
