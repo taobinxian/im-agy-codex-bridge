@@ -1,5 +1,12 @@
+import { execFile } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { promisify } from 'node:util';
 import * as lark from '@larksuiteoapi/node-sdk';
 import type {
   BotMessenger,
@@ -16,6 +23,7 @@ import {
   validateSendableFilePath,
   type AtReplacement,
 } from '../mentions.js';
+import { formatElapsedDuration } from '../progress.js';
 
 export type {
   IncomingMention,
@@ -61,15 +69,41 @@ interface RawReceiveEvent {
 }
 
 const MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024;
+const INBOUND_CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
+const INBOUND_MAX_AGE_MS = 72 * 60 * 60 * 1000;
+const MEDIA_PROBE_TIMEOUT_MS = 10_000;
+const execFileAsync = promisify(execFile);
+const inboundDownloads = new Map<string, Promise<string>>();
+const lastInboundCleanup = new Map<string, number>();
+
+export interface FeishuInboundResource {
+  kind: 'image' | 'video' | 'audio' | 'file';
+  resourceType: 'image' | 'file';
+  fileKey: string;
+  fileName?: string;
+  durationMs?: number;
+}
+
+export interface VideoCoverAndDuration {
+  coverPath?: string;
+  durationMs?: number;
+  cleanup?: () => Promise<void> | void;
+}
+
+const inboundLabels = { image: '图片', video: '视频', audio: '语音', file: '文件' };
+const inboundExtensions = { image: '.png', video: '.mp4', audio: '.opus', file: '.bin' };
+const mimeExtensions = new Map([
+  ['video/mp4', '.mp4'], ['image/jpeg', '.jpg'], ['image/png', '.png'], ['image/webp', '.webp'],
+  ['image/gif', '.gif'], ['audio/ogg', '.ogg'], ['audio/opus', '.opus'], ['audio/mpeg', '.mp3'],
+  ['audio/wav', '.wav'], ['audio/x-wav', '.wav'], ['application/pdf', '.pdf'],
+]);
 
 function toSdkDomain(domain: FeishuDomain): lark.Domain {
   return domain === 'lark' ? lark.Domain.Lark : lark.Domain.Feishu;
 }
 
-function mapFeishuFileType(filePath: string): 'opus' | 'mp4' | 'pdf' | 'doc' | 'xls' | 'ppt' | 'stream' {
+function mapFeishuFileType(filePath: string): 'pdf' | 'doc' | 'xls' | 'ppt' | 'stream' {
   const ext = path.extname(filePath).toLowerCase();
-  if (ext === '.opus') return 'opus';
-  if (ext === '.mp4') return 'mp4';
   if (ext === '.pdf') return 'pdf';
   if (ext === '.doc' || ext === '.docx') return 'doc';
   if (ext === '.xls' || ext === '.xlsx') return 'xls';
@@ -77,17 +111,182 @@ function mapFeishuFileType(filePath: string): 'opus' | 'mp4' | 'pdf' | 'doc' | '
   return 'stream';
 }
 
+function positiveDurationMs(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : undefined;
+}
+
+function safeInboundFileName(fileName: string): string {
+  return fileName.replace(/[\\/<>:"|?*\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, '_')
+    .replace(/\.{2,}/g, '_')
+    .trim();
+}
+
+function resourceFromObject(messageType: string, value: Record<string, unknown>): FeishuInboundResource | undefined {
+  if (messageType === 'image' && typeof value.image_key === 'string' && value.image_key) {
+    return { kind: 'image', resourceType: 'image', fileKey: value.image_key };
+  }
+  if (!['media', 'audio', 'file'].includes(messageType) || typeof value.file_key !== 'string' || !value.file_key) {
+    return undefined;
+  }
+  const resource: FeishuInboundResource = {
+    kind: messageType === 'media' ? 'video' : messageType === 'audio' ? 'audio' : 'file',
+    resourceType: 'file',
+    fileKey: value.file_key,
+  };
+  if (messageType !== 'audio' && typeof value.file_name === 'string') resource.fileName = value.file_name;
+  const durationMs = positiveDurationMs(value.duration);
+  if (messageType !== 'file' && durationMs) resource.durationMs = durationMs;
+  return resource;
+}
+
+export function extractFeishuResources(messageType: string, rawContent: string): FeishuInboundResource[] {
+  try {
+    const parsed = JSON.parse(rawContent) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== 'object') return [];
+    const resources: FeishuInboundResource[] = [];
+    const seen = new Set<string>();
+    const add = (resource: FeishuInboundResource | undefined) => {
+      if (!resource) return;
+      const key = `${resource.resourceType}:${resource.fileKey}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      resources.push(resource);
+    };
+
+    if (messageType !== 'post') {
+      add(resourceFromObject(messageType, parsed));
+      return resources;
+    }
+
+    for (const wrapper of [parsed.zh_cn, parsed.en_us, parsed]) {
+      if (!wrapper || typeof wrapper !== 'object') continue;
+      const content = (wrapper as Record<string, unknown>).content;
+      if (!Array.isArray(content)) continue;
+      for (const row of content) {
+        if (!Array.isArray(row)) continue;
+        for (const node of row) {
+          if (!node || typeof node !== 'object') continue;
+          const item = node as Record<string, unknown>;
+          if (item.tag === 'img') add(resourceFromObject('image', item));
+          if (item.tag === 'media') add(resourceFromObject('media', item));
+        }
+      }
+    }
+    return resources;
+  } catch {
+    return [];
+  }
+}
+
+function extensionFromContentType(contentType: unknown): string | undefined {
+  if (typeof contentType !== 'string') return undefined;
+  return mimeExtensions.get(contentType.split(';', 1)[0].trim().toLowerCase());
+}
+
+async function extensionFromMagic(filePath: string): Promise<string | undefined> {
+  const file = await fs.promises.open(filePath, 'r');
+  try {
+    const { buffer, bytesRead } = await file.read(Buffer.alloc(12));
+    const data = buffer.subarray(0, bytesRead);
+    if (data.subarray(0, 8).toString('hex') === '89504e470d0a1a0a') return '.png';
+    if (data.subarray(0, 3).toString('hex') === 'ffd8ff') return '.jpg';
+    if (/^GIF8[79]a/.test(data.toString('ascii'))) return '.gif';
+    if (data.subarray(0, 4).toString() === 'RIFF' && data.subarray(8, 12).toString() === 'WEBP') return '.webp';
+    if (data.subarray(4, 8).toString() === 'ftyp') return '.mp4';
+    if (data.subarray(0, 4).toString() === 'OggS') return '.ogg';
+    if (data.subarray(0, 5).toString() === '%PDF-') return '.pdf';
+  } finally {
+    await file.close();
+  }
+  return undefined;
+}
+
+async function probeMediaDurationMs(filePath: string): Promise<number | undefined> {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', filePath],
+      { timeout: MEDIA_PROBE_TIMEOUT_MS, killSignal: 'SIGKILL' },
+    );
+    return positiveDurationMs(Math.round(Number(stdout.trim()) * 1000));
+  } catch {
+    return undefined;
+  }
+}
+
+async function defaultExtractVideoCoverAndDuration(filePath: string): Promise<VideoCoverAndDuration> {
+  const coverPath = path.join(os.tmpdir(), `im-agy-feishu-cover-${process.pid}-${randomBytes(8).toString('hex')}.jpg`);
+  const cleanup = () => fs.promises.rm(coverPath, { force: true });
+  let hasCover = false;
+  try {
+    const [durationMs] = await Promise.all([
+      probeMediaDurationMs(filePath),
+      execFileAsync('ffmpeg', ['-nostdin', '-n', '-ss', '0', '-i', filePath, '-frames:v', '1', '-f', 'image2', coverPath],
+        { timeout: MEDIA_PROBE_TIMEOUT_MS, killSignal: 'SIGKILL' }),
+    ]);
+    hasCover = (await fs.promises.stat(coverPath)).size > 0;
+    return hasCover ? { coverPath, durationMs, cleanup } : {};
+  } catch {
+    return {};
+  } finally {
+    if (!hasCover) await cleanup().catch(() => undefined);
+  }
+}
+
+async function withUploadStream<T>(filePath: string, upload: (file: fs.ReadStream) => Promise<T>): Promise<T> {
+  const file = fs.createReadStream(filePath);
+  try {
+    await once(file, 'open');
+    return await upload(file);
+  } finally {
+    file.destroy();
+    if (!file.closed) await once(file, 'close').catch(() => undefined);
+  }
+}
+
+interface FeishuApiErrorData {
+  code?: number;
+  msg?: string;
+}
+
 function formatFeishuApiError(err: unknown): string {
   if (err && typeof err === 'object') {
-    const respData = (err as { response?: { data?: { code?: number; msg?: string } } }).response?.data;
-    if (respData?.code) {
+    const error = err as FeishuApiErrorData & { response?: { data?: FeishuApiErrorData } };
+    const respData = error.response?.data ?? error;
+    if (typeof respData.code === 'number' && respData.code !== 0) {
       if (respData.code === 99991672) {
         return `缺少飞书应用权限 (code=99991672): ${respData.msg ?? '请检查 im:resource 权限是否开通并发布版本'}`;
+      }
+      if (respData.code === 230055) {
+        return `飞书上传文件类型与消息类型不匹配 (code=230055): ${respData.msg ?? '请检查 file_type 与 msg_type'}`;
       }
       return `code=${respData.code}: ${respData.msg ?? 'Feishu API error'}`;
     }
   }
   return err instanceof Error ? err.message : String(err);
+}
+
+async function formatInboundError(err: unknown): Promise<string> {
+  const data = (err as { response?: { data?: unknown } } | null)?.response?.data;
+  if (data instanceof Readable) {
+    // The SDK also returns the error body as a stream for resource downloads.
+    const chunks: Buffer[] = [];
+    let size = 0;
+    try {
+      for await (const chunk of data) {
+        const buffer = Buffer.from(chunk);
+        size += buffer.length;
+        if (size > 16 * 1024) break;
+        chunks.push(buffer);
+      }
+      if (size <= 16 * 1024) {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString()) as FeishuApiErrorData | null;
+        if (parsed?.code) return formatFeishuApiError(parsed);
+      }
+    } catch {
+      // Keep the original request error if the body is unavailable.
+    }
+  }
+  return formatFeishuApiError(err);
 }
 
 const TRANSIENT_NETWORK_CODES = new Set([
@@ -275,6 +474,9 @@ export class BotClient implements BotMessenger {
   readonly domain: FeishuDomain;
   readonly client: lark.Client;
   private readonly blockedPathPatterns: string[];
+  private readonly inboundDir: string;
+  private readonly extractVideoCoverAndDuration: (filePath: string) => Promise<VideoCoverAndDuration>;
+  private readonly probeAudioDurationMs: (filePath: string) => Promise<number | undefined>;
   private wsClient?: lark.WSClient;
   private botOpenId?: string;
   private resolvedName: string;
@@ -282,12 +484,20 @@ export class BotClient implements BotMessenger {
   constructor(
     config: BotAppConfig,
     domain: FeishuDomain,
-    options?: { blockedPathPatterns?: string[] },
+    options?: {
+      blockedPathPatterns?: string[];
+      inboundDir?: string;
+      extractVideoCoverAndDuration?: (filePath: string) => Promise<VideoCoverAndDuration>;
+      probeAudioDurationMs?: (filePath: string) => Promise<number | undefined>;
+    },
   ) {
     this.id = config.id;
     this.config = config;
     this.domain = domain;
     this.blockedPathPatterns = options?.blockedPathPatterns ?? [];
+    this.inboundDir = path.resolve(options?.inboundDir ?? path.join(os.tmpdir(), 'im-agy-codex-bridge', 'feishu-inbound'));
+    this.extractVideoCoverAndDuration = options?.extractVideoCoverAndDuration ?? defaultExtractVideoCoverAndDuration;
+    this.probeAudioDurationMs = options?.probeAudioDurationMs ?? probeMediaDurationMs;
     this.botOpenId = config.openIdOverride;
     this.resolvedName = config.name;
     this.client = new lark.Client({
@@ -349,13 +559,8 @@ export class BotClient implements BotMessenger {
   async start(onMessage: (msg: IncomingMessage) => Promise<void>): Promise<void> {
     const dispatcher = new lark.EventDispatcher({}).register({
       'im.message.receive_v1': async (data: RawReceiveEvent) => {
-        const normalized = this.normalizeEvent(data);
-        if (!normalized) return;
-        console.log(
-          `[Inbound:${normalized.botId}] chat=${normalized.chatId} (${normalized.chatType}) senderType=${normalized.senderType} unionId=${normalized.senderUnionId ?? '-'} openId=${normalized.senderOpenId ?? '-'} mentionedSelf=${normalized.mentionedSelf}`,
-        );
-        // Never await long-running agent turns inside the Feishu WS ACK callback.
-        void onMessage(normalized).catch((err) => {
+        // Never await resource downloads or long-running agent turns inside the Feishu WS ACK callback.
+        void this.handleReceiveEvent(data, onMessage).catch((err) => {
           console.error(`[BotClient:${this.id}] Unhandled message handler error:`, err);
         });
       },
@@ -376,6 +581,146 @@ export class BotClient implements BotMessenger {
 
   stop(): void {
     this.wsClient?.close({ force: false });
+  }
+
+  private scheduleInboundCleanup(): void {
+    const now = Date.now();
+    if (now - (lastInboundCleanup.get(this.inboundDir) ?? -Infinity) < INBOUND_CLEANUP_INTERVAL_MS) return;
+    lastInboundCleanup.set(this.inboundDir, now);
+    void this.cleanupExpiredInboundFiles();
+  }
+
+  private async cleanupExpiredInboundFiles(): Promise<void> {
+    try {
+      const entries = await fs.promises.readdir(this.inboundDir, { withFileTypes: true });
+      const cutoff = Date.now() - INBOUND_MAX_AGE_MS;
+      await Promise.all(entries.map(async (entry) => {
+        if (!entry.isFile() || entry.name.includes('.tmp-')) return;
+        const filePath = path.join(this.inboundDir, entry.name);
+        try {
+          const stat = await fs.promises.stat(filePath);
+          if (stat.mtimeMs < cutoff) await fs.promises.rm(filePath, { force: true });
+        } catch {
+          // Cleanup is best effort.
+        }
+      }));
+    } catch {
+      // The directory may not exist until the first inbound resource arrives.
+    }
+  }
+
+  private async findExistingInboundFile(stem: string): Promise<string | undefined> {
+    const entries = await fs.promises.readdir(this.inboundDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.startsWith(`${stem}.`) || entry.name.includes('.tmp-')) continue;
+      const candidate = path.join(this.inboundDir, entry.name);
+      const stat = await fs.promises.stat(candidate).catch(() => undefined);
+      if (stat && stat.size > 0) return candidate;
+    }
+    return undefined;
+  }
+
+  private async downloadInboundResource(
+    messageId: string,
+    resource: FeishuInboundResource,
+  ): Promise<string> {
+    const stem = createHash('sha256')
+      .update(JSON.stringify([messageId, resource.resourceType, resource.fileKey]))
+      .digest('hex').slice(0, 32);
+    const key = path.join(this.inboundDir, stem);
+    for (let pending = inboundDownloads.get(key); pending; pending = inboundDownloads.get(key)) {
+      try {
+        return await pending;
+      } catch {
+        // The other bot may lack permissions. Let this bot try with its own credentials.
+      }
+    }
+    const download = this.fetchInboundResource(messageId, resource, stem);
+    inboundDownloads.set(key, download);
+    try {
+      return await download;
+    } finally {
+      inboundDownloads.delete(key);
+    }
+  }
+
+  private async fetchInboundResource(messageId: string, resource: FeishuInboundResource, stem: string): Promise<string> {
+    await fs.promises.mkdir(this.inboundDir, { recursive: true, mode: 0o700 });
+    const existing = await this.findExistingInboundFile(stem);
+    if (existing) return existing;
+
+    const response = await withFeishuRetry(
+      () => this.client.im.v1.messageResource.get({
+        path: { message_id: messageId, file_key: resource.fileKey },
+        params: { type: resource.resourceType },
+      }),
+      `${this.id}:messageResource.get(${resource.resourceType})`,
+    );
+    const safeName = safeInboundFileName(resource.fileName ?? '');
+    const nameExt = path.extname(safeName).toLowerCase();
+    const fileExt = nameExt !== '.' && Buffer.byteLength(nameExt) <= 180 && !nameExt.startsWith('.tmp-') ? nameExt : '';
+    const headerExt = extensionFromContentType(response.headers?.['content-type'] ?? response.headers?.['Content-Type']);
+    const dest = path.resolve(this.inboundDir, `${stem}${fileExt || headerExt || inboundExtensions[resource.kind]}`);
+    if (!dest.startsWith(`${this.inboundDir}${path.sep}`)) throw new Error('飞书入站文件路径校验失败');
+    const tmpPath = `${dest}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
+    try {
+      if (typeof response.writeFile === 'function') {
+        await response.writeFile(tmpPath);
+      } else {
+        await pipeline(response.getReadableStream(), fs.createWriteStream(tmpPath));
+      }
+      if ((await fs.promises.stat(tmpPath)).size === 0) throw new Error('飞书返回的文件为空');
+      const extension = fileExt || headerExt || await extensionFromMagic(tmpPath) || inboundExtensions[resource.kind];
+      const finalPath = path.resolve(this.inboundDir, `${stem}${extension}`);
+      if (!finalPath.startsWith(`${this.inboundDir}${path.sep}`)) throw new Error('飞书入站文件路径校验失败');
+      const completed = await this.findExistingInboundFile(stem);
+      if (completed) return completed;
+      try {
+        await fs.promises.rename(tmpPath, finalPath);
+      } catch (err) {
+        const concurrentFile = await this.findExistingInboundFile(stem);
+        if (concurrentFile) return concurrentFile;
+        throw err;
+      }
+      return finalPath;
+    } finally {
+      await fs.promises.rm(tmpPath, { force: true }).catch(() => undefined);
+    }
+  }
+
+  private async handleReceiveEvent(
+    data: RawReceiveEvent,
+    onMessage: (msg: IncomingMessage) => Promise<void>,
+  ): Promise<void> {
+    const normalized = this.normalizeEvent(data);
+    if (!normalized) return;
+    console.log(
+      `[Inbound:${normalized.botId}] chat=${normalized.chatId} (${normalized.chatType}) senderType=${normalized.senderType} unionId=${normalized.senderUnionId ?? '-'} openId=${normalized.senderOpenId ?? '-'} mentionedSelf=${normalized.mentionedSelf}`,
+    );
+    const resources = extractFeishuResources(normalized.messageType, data.message?.content ?? '');
+    if (
+      resources.length > 0 &&
+      (data.sender?.sender_type ?? 'user') === 'user' &&
+      data.sender?.sender_id?.open_id !== this.botOpenId
+    ) {
+      const resourceLines: string[] = [];
+      for (const resource of resources) {
+        const label = inboundLabels[resource.kind];
+        const fileName = safeInboundFileName(resource.fileName ?? '');
+        try {
+          const filePath = await this.downloadInboundResource(normalized.messageId, resource);
+          const duration = resource.durationMs ? formatElapsedDuration(resource.durationMs / 1000) : '';
+          const details = [fileName, duration].filter(Boolean).join(', ');
+          resourceLines.push(`[飞书${label}] ${filePath}${details ? ` (${details})` : ''}`);
+        } catch (err) {
+          const name = fileName || safeInboundFileName(resource.fileKey);
+          resourceLines.push(`[飞书${label}下载失败: ${name} (${await formatInboundError(err)})]`);
+        }
+      }
+      normalized.text = [normalized.text, ...resourceLines].filter(Boolean).join('\n\n').trim();
+    }
+    this.scheduleInboundCleanup();
+    await onMessage(normalized);
   }
 
   private normalizeEvent(data: RawReceiveEvent): IncomingMessage | null {
@@ -458,13 +803,13 @@ export class BotClient implements BotMessenger {
           [500, 1500],
         );
         if (res?.code && res.code !== 0) {
-          throw new Error(`reply failed code=${res.code}: ${res.msg}`);
+          throw new Error(`Feishu message.reply (${msgType}) failed: ${formatFeishuApiError(res)}`);
         }
         if (res?.data?.message_id) {
           return res.data.message_id;
         }
       } catch (err) {
-        console.warn(`[BotClient:${this.id}] reply (${msgType}) failed, falling back to create:`, err);
+        console.warn(`[BotClient:${this.id}] reply (${msgType}) failed, falling back to create:`, formatFeishuApiError(err));
       }
     }
 
@@ -482,7 +827,7 @@ export class BotClient implements BotMessenger {
       [500, 1500],
     );
     if (res?.code && res.code !== 0) {
-      throw new Error(`Feishu message.create (${msgType}) failed code=${res.code}: ${res.msg ?? 'unknown'}`);
+      throw new Error(`Feishu message.create (${msgType}) failed: ${formatFeishuApiError(res)}`);
     }
     return res?.data?.message_id;
   }
@@ -560,6 +905,48 @@ export class BotClient implements BotMessenger {
     }
   }
 
+  private async uploadImage(filePath: string): Promise<string> {
+    const response = await withFeishuRetry(
+      () => withUploadStream(filePath, (image) =>
+        this.client.im.v1.image.create({ data: { image_type: 'message', image } })),
+      `${this.id}:image.create`,
+    ) as (FeishuApiErrorData & {
+      image_key?: string;
+      data?: { image_key?: string };
+    }) | null;
+    if (response?.code) throw new Error(formatFeishuApiError(response));
+    const imageKey = response?.image_key ?? response?.data?.image_key;
+    if (!imageKey) throw new Error('飞书图片上传未返回 image_key');
+    return imageKey;
+  }
+
+  private async uploadFile(
+    filePath: string,
+    fileType: ReturnType<typeof mapFeishuFileType> | 'mp4' | 'opus',
+    durationMs?: number,
+  ): Promise<string> {
+    const duration = positiveDurationMs(durationMs);
+    const response = await withFeishuRetry(
+      () => withUploadStream(filePath, (file) =>
+        this.client.im.v1.file.create({
+          data: {
+            file_type: fileType,
+            file_name: path.basename(filePath),
+            file,
+            ...(duration ? { duration } : {}),
+          },
+        })),
+      `${this.id}:file.create(${fileType})`,
+    ) as (FeishuApiErrorData & {
+      file_key?: string;
+      data?: { file_key?: string };
+    }) | null;
+    if (response?.code) throw new Error(formatFeishuApiError(response));
+    const fileKey = response?.file_key ?? response?.data?.file_key;
+    if (!fileKey) throw new Error('飞书文件上传未返回 file_key');
+    return fileKey;
+  }
+
   async sendLocalFile(
     chatId: string,
     rawPath: string,
@@ -570,58 +957,46 @@ export class BotClient implements BotMessenger {
       return { ok: false, error: check.reason };
     }
 
+    const filePath = check.resolvedPath;
+    const send = async (msgType: string, content: Record<string, string>): Promise<SendLocalFileResult> => ({
+      ok: true,
+      messageId: await this.sendRawMessage(chatId, msgType, JSON.stringify(content), replyToMessageId),
+    });
+
     try {
       if (check.isImage && check.size <= MAX_IMAGE_UPLOAD_BYTES) {
-        const imgRes = (await withFeishuRetry(
-          () =>
-            this.client.im.v1.image.create({
-              data: {
-                image_type: 'message',
-                image: fs.createReadStream(check.resolvedPath),
-              },
-            }),
-          `${this.id}:image.create`,
-          [500, 1500],
-        )) as { image_key?: string; data?: { image_key?: string } } | null;
+        return await send('image', { image_key: await this.uploadImage(filePath) });
+      }
 
-        const imageKey = imgRes?.image_key ?? imgRes?.data?.image_key;
-        if (!imageKey) {
-          return { ok: false, error: '飞书图片上传未返回 image_key' };
+      const ext = path.extname(filePath).toLowerCase();
+      if (ext === '.mp4' || ext === '.opus') {
+        let cover: VideoCoverAndDuration | undefined;
+        try {
+          if (ext === '.opus') {
+            const durationMs = await this.probeAudioDurationMs(filePath).catch(() => undefined);
+            const fileKey = await this.uploadFile(filePath, 'opus', durationMs);
+            return await send('audio', { file_key: fileKey });
+          }
+
+          cover = await this.extractVideoCoverAndDuration(filePath);
+          if (cover.coverPath) {
+            const imageKey = await this.uploadImage(cover.coverPath);
+            const fileKey = await this.uploadFile(filePath, 'mp4', cover.durationMs);
+            return await send('media', { file_key: fileKey, image_key: imageKey });
+          }
+        } catch (err) {
+          console.warn(`[BotClient:${this.id}] Native ${ext} send failed, falling back to file:`, formatFeishuApiError(err));
+        } finally {
+          try {
+            await cover?.cleanup?.();
+          } catch (err) {
+            console.warn(`[BotClient:${this.id}] Video cover cleanup failed:`, formatFeishuApiError(err));
+          }
         }
-        const messageId = await this.sendRawMessage(
-          chatId,
-          'image',
-          JSON.stringify({ image_key: imageKey }),
-          replyToMessageId,
-        );
-        return { ok: true, messageId };
       }
 
-      const fileType = mapFeishuFileType(check.resolvedPath);
-      const fileRes = (await withFeishuRetry(
-        () =>
-          this.client.im.v1.file.create({
-            data: {
-              file_type: fileType,
-              file_name: path.basename(check.resolvedPath),
-              file: fs.createReadStream(check.resolvedPath),
-            },
-          }),
-        `${this.id}:file.create`,
-        [500, 1500],
-      )) as { file_key?: string; data?: { file_key?: string } } | null;
-
-      const fileKey = fileRes?.file_key ?? fileRes?.data?.file_key;
-      if (!fileKey) {
-        return { ok: false, error: '飞书文件上传未返回 file_key' };
-      }
-      const messageId = await this.sendRawMessage(
-        chatId,
-        'file',
-        JSON.stringify({ file_key: fileKey }),
-        replyToMessageId,
-      );
-      return { ok: true, messageId };
+      const fileKey = await this.uploadFile(filePath, mapFeishuFileType(filePath));
+      return await send('file', { file_key: fileKey });
     } catch (err) {
       return { ok: false, error: formatFeishuApiError(err) };
     }

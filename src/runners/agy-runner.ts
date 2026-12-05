@@ -286,6 +286,7 @@ export function buildAgyPrompt(input: AgyRunInput, config: AppConfig): string {
         `[飞书消息展示与发文件能力]`,
         `1. 你的回复会以飞书卡片 Markdown (Card 2.0) 渲染，支持标题、加粗、列表、表格、代码块和链接，请直接使用标准 Markdown。`,
         `2. 如果用户要查看本地文件或图片（例如 .html、.md、.pdf、.png 等），请在回复中单独一行输出指令 \`[SEND_FILE:/绝对路径/文件名]\`（或 \`[SEND_IMAGE:/绝对路径/图片]\`），桥接器会自动上传并直接发到飞书群里作为附件。`,
+        '3. 收到 [飞书图片]、[飞书视频]、[飞书语音] 或 [飞书文件] 后，可直接使用所附本地路径读取、看图、转写或处理附件。用 `[SEND_FILE:/绝对路径/文件名]` 也可发送 .mp4 视频和音频。',
       ];
 
   return [

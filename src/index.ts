@@ -45,7 +45,10 @@ async function main(): Promise<void> {
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
 
   if (config.feishuEnabled) {
-    const clientOpts = { blockedPathPatterns: config.blockedPathPatterns };
+    const clientOpts = {
+      blockedPathPatterns: config.blockedPathPatterns,
+      inboundDir: path.join(path.dirname(config.stateFile), 'inbound', 'feishu'),
+    };
     const feishuAgy = new BotClient(config.agyBot, config.feishuDomain, clientOpts);
     const feishuCodex = new BotClient(config.codexBot, config.feishuDomain, clientOpts);
     const [agyInfo, codexInfo] = await Promise.all([feishuAgy.init(), feishuCodex.init()]);
