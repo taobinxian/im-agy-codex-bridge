@@ -1,7 +1,7 @@
 {
   "name": "im-agy-codex-bridge",
   "displayName": "IM Antigravity × Codex Bridge",
-  "version": "1.3.12",
+  "version": "1.3.13",
   "description": "Connect local Antigravity and OpenAI Codex to Feishu/Lark, Telegram, DingTalk Stream, personal WeChat, and WeCom Smart Bot Long Connection (企业微信智能机器人长连接) with progress updates, file delivery, and group relay.",
   "logo": "assets/logo.svg",
   "author": {
