@@ -69,6 +69,9 @@ interface RawReceiveEvent {
 }
 
 const MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024;
+const DEFAULT_INBOUND_RANGE_CHUNK_BYTES = 16 * 1024 * 1024;
+const DEFAULT_MAX_INBOUND_FILE_BYTES = 1024 * 1024 * 1024;
+const INBOUND_RESOURCE_TOO_LARGE = 234037;
 const INBOUND_CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
 const INBOUND_MAX_AGE_MS = 72 * 60 * 60 * 1000;
 const MEDIA_PROBE_TIMEOUT_MS = 10_000;
@@ -83,6 +86,8 @@ export interface FeishuInboundResource {
   fileName?: string;
   durationMs?: number;
 }
+
+type InboundResourceRequest = NonNullable<Parameters<lark.Client['im']['v1']['messageResource']['get']>[0]>;
 
 export interface VideoCoverAndDuration {
   coverPath?: string;
@@ -183,6 +188,10 @@ function extensionFromContentType(contentType: unknown): string | undefined {
   return mimeExtensions.get(contentType.split(';', 1)[0].trim().toLowerCase());
 }
 
+function inboundHeader(headers: Record<string, unknown> | undefined, name: string): unknown {
+  return Object.entries(headers ?? {}).find(([key]) => key.toLowerCase() === name)?.[1];
+}
+
 async function extensionFromMagic(filePath: string): Promise<string | undefined> {
   const file = await fs.promises.open(filePath, 'r');
   try {
@@ -265,28 +274,45 @@ function formatFeishuApiError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-async function formatInboundError(err: unknown): Promise<string> {
-  const data = (err as { response?: { data?: unknown } } | null)?.response?.data;
-  if (data instanceof Readable) {
-    // The SDK also returns the error body as a stream for resource downloads.
-    const chunks: Buffer[] = [];
-    let size = 0;
-    try {
-      for await (const chunk of data) {
-        const buffer = Buffer.from(chunk);
-        size += buffer.length;
-        if (size > 16 * 1024) break;
-        chunks.push(buffer);
-      }
-      if (size <= 16 * 1024) {
-        const parsed = JSON.parse(Buffer.concat(chunks).toString()) as FeishuApiErrorData | null;
-        if (parsed?.code) return formatFeishuApiError(parsed);
-      }
-    } catch {
-      // Keep the original request error if the body is unavailable.
+async function readInboundErrorBody(stream: Readable): Promise<FeishuApiErrorData | undefined> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  try {
+    for await (const chunk of stream) {
+      const buffer = Buffer.from(chunk);
+      size += buffer.length;
+      if (size > 16 * 1024) return undefined;
+      chunks.push(buffer);
     }
+    const parsed = JSON.parse(Buffer.concat(chunks).toString()) as FeishuApiErrorData | null;
+    if (typeof parsed?.code === 'number' && parsed.code !== 0) return parsed;
+  } catch {
+    // Keep the original request error if the body is unavailable.
   }
-  return formatFeishuApiError(err);
+  return undefined;
+}
+
+const inboundErrorBodies = new WeakMap<Readable, Promise<FeishuApiErrorData | undefined>>();
+
+async function parseInboundError(err: unknown): Promise<FeishuApiErrorData | undefined> {
+  const data = (err as { response?: { data?: unknown } } | null)?.response?.data ?? err;
+  if (data instanceof Readable) {
+    // The fallback decision and the final error message share the SDK's one-shot body.
+    let parsed = inboundErrorBodies.get(data);
+    if (!parsed) {
+      parsed = readInboundErrorBody(data);
+      inboundErrorBodies.set(data, parsed);
+    }
+    return parsed;
+  }
+  if (data && typeof data === 'object' && 'code' in data && typeof data.code === 'number' && data.code !== 0) {
+    return { code: data.code, msg: 'msg' in data && typeof data.msg === 'string' ? data.msg : undefined };
+  }
+  return undefined;
+}
+
+async function formatInboundError(err: unknown): Promise<string> {
+  return formatFeishuApiError(await parseInboundError(err) ?? err);
 }
 
 const TRANSIENT_NETWORK_CODES = new Set([
@@ -475,6 +501,8 @@ export class BotClient implements BotMessenger {
   readonly client: lark.Client;
   private readonly blockedPathPatterns: string[];
   private readonly inboundDir: string;
+  private readonly inboundRangeChunkBytes: number;
+  private readonly maxInboundFileBytes: number;
   private readonly extractVideoCoverAndDuration: (filePath: string) => Promise<VideoCoverAndDuration>;
   private readonly probeAudioDurationMs: (filePath: string) => Promise<number | undefined>;
   private wsClient?: lark.WSClient;
@@ -487,6 +515,8 @@ export class BotClient implements BotMessenger {
     options?: {
       blockedPathPatterns?: string[];
       inboundDir?: string;
+      inboundRangeChunkBytes?: number;
+      maxInboundFileBytes?: number;
       extractVideoCoverAndDuration?: (filePath: string) => Promise<VideoCoverAndDuration>;
       probeAudioDurationMs?: (filePath: string) => Promise<number | undefined>;
     },
@@ -496,6 +526,10 @@ export class BotClient implements BotMessenger {
     this.domain = domain;
     this.blockedPathPatterns = options?.blockedPathPatterns ?? [];
     this.inboundDir = path.resolve(options?.inboundDir ?? path.join(os.tmpdir(), 'im-agy-codex-bridge', 'feishu-inbound'));
+    const chunkBytes = options?.inboundRangeChunkBytes ?? DEFAULT_INBOUND_RANGE_CHUNK_BYTES;
+    const maxBytes = options?.maxInboundFileBytes ?? Number(process.env.FEISHU_MAX_INBOUND_FILE_BYTES);
+    this.inboundRangeChunkBytes = Number.isSafeInteger(chunkBytes) && chunkBytes > 0 ? chunkBytes : DEFAULT_INBOUND_RANGE_CHUNK_BYTES;
+    this.maxInboundFileBytes = Number.isSafeInteger(maxBytes) && maxBytes > 0 ? maxBytes : DEFAULT_MAX_INBOUND_FILE_BYTES;
     this.extractVideoCoverAndDuration = options?.extractVideoCoverAndDuration ?? defaultExtractVideoCoverAndDuration;
     this.probeAudioDurationMs = options?.probeAudioDurationMs ?? probeMediaDurationMs;
     this.botOpenId = config.openIdOverride;
@@ -649,27 +683,38 @@ export class BotClient implements BotMessenger {
     const existing = await this.findExistingInboundFile(stem);
     if (existing) return existing;
 
-    const response = await withFeishuRetry(
-      () => this.client.im.v1.messageResource.get({
-        path: { message_id: messageId, file_key: resource.fileKey },
-        params: { type: resource.resourceType },
-      }),
-      `${this.id}:messageResource.get(${resource.resourceType})`,
-    );
+    const request: InboundResourceRequest = {
+      path: { message_id: messageId, file_key: resource.fileKey },
+      params: { type: resource.resourceType },
+    };
+    const label = `${this.id}:messageResource.get(${resource.resourceType})`;
+    const response = await withFeishuRetry(() => this.client.im.v1.messageResource.get(request), label).catch(async (err) => {
+      if ((await parseInboundError(err))?.code === INBOUND_RESOURCE_TOO_LARGE) return null;
+      throw err;
+    });
     const safeName = safeInboundFileName(resource.fileName ?? '');
     const nameExt = path.extname(safeName).toLowerCase();
     const fileExt = nameExt !== '.' && Buffer.byteLength(nameExt) <= 180 && !nameExt.startsWith('.tmp-') ? nameExt : '';
-    const headerExt = extensionFromContentType(response.headers?.['content-type'] ?? response.headers?.['Content-Type']);
+    let headerExt = extensionFromContentType(inboundHeader(response?.headers, 'content-type'));
     const dest = path.resolve(this.inboundDir, `${stem}${fileExt || headerExt || inboundExtensions[resource.kind]}`);
     if (!dest.startsWith(`${this.inboundDir}${path.sep}`)) throw new Error('飞书入站文件路径校验失败');
     const tmpPath = `${dest}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
     try {
-      if (typeof response.writeFile === 'function') {
+      let expectedSize: number | undefined;
+      if (response === null) {
+        const ranged = await this.fetchInboundRanges(request, tmpPath, label);
+        expectedSize = ranged.total;
+        headerExt = extensionFromContentType(ranged.contentType);
+      } else if (typeof response.writeFile === 'function') {
         await response.writeFile(tmpPath);
       } else {
         await pipeline(response.getReadableStream(), fs.createWriteStream(tmpPath));
       }
-      if ((await fs.promises.stat(tmpPath)).size === 0) throw new Error('飞书返回的文件为空');
+      const { size } = await fs.promises.stat(tmpPath);
+      if (expectedSize !== undefined && size !== expectedSize) {
+        throw new Error(`飞书入站文件字节数不符，预期 ${expectedSize} 字节，实际 ${size} 字节`);
+      }
+      if (size === 0) throw new Error('飞书返回的文件为空');
       const extension = fileExt || headerExt || await extensionFromMagic(tmpPath) || inboundExtensions[resource.kind];
       const finalPath = path.resolve(this.inboundDir, `${stem}${extension}`);
       if (!finalPath.startsWith(`${this.inboundDir}${path.sep}`)) throw new Error('飞书入站文件路径校验失败');
@@ -686,6 +731,61 @@ export class BotClient implements BotMessenger {
     } finally {
       await fs.promises.rm(tmpPath, { force: true }).catch(() => undefined);
     }
+  }
+
+  private async fetchInboundRanges(
+    request: InboundResourceRequest,
+    tmpPath: string,
+    label: string,
+  ): Promise<{ total: number; contentType: unknown }> {
+    await fs.promises.writeFile(tmpPath, '', { flag: 'wx' });
+    let offset = 0;
+    let total: number | undefined;
+    let contentType: unknown;
+    do {
+      const length = total === undefined ? this.inboundRangeChunkBytes : Math.min(this.inboundRangeChunkBytes, total - offset);
+      const requestedEnd = offset + length - 1;
+      const range = `bytes=${offset}-${requestedEnd}`;
+      const part = await withFeishuRetry(async () => {
+        const response = await this.client.im.v1.messageResource.get(request, { headers: { Range: range } });
+        const stream = response.getReadableStream();
+        try {
+          const header = inboundHeader(response.headers, 'content-range');
+          const match = typeof header === 'string' ? /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(header.trim()) : null;
+          const [start, end, reportedTotal] = match ? match.slice(1).map(Number) : [];
+          if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || !Number.isSafeInteger(reportedTotal)
+            || start !== offset || end < start || end > requestedEnd || reportedTotal <= 0 || end >= reportedTotal
+            || (total !== undefined && reportedTotal !== total)) {
+            throw new Error(`飞书入站分片 ${range} 的 Content-Range 无效 (${header ?? '缺失'})`);
+          }
+          if (reportedTotal > this.maxInboundFileBytes) {
+            throw new Error(`飞书入站文件 ${reportedTotal} 字节，超过上限 ${this.maxInboundFileBytes} 字节`);
+          }
+
+          // A previous attempt can leave bytes beyond offset before the stream fails.
+          await fs.promises.truncate(tmpPath, offset);
+          const expected = end - start + 1;
+          const sizeError = (actual: number) =>
+            new Error(`飞书入站分片字节数不符 (${range})，预期 ${expected} 字节，实际 ${actual} 字节`);
+          await pipeline(stream, async function* (source) {
+            let size = 0;
+            for await (const chunk of source) {
+              size += chunk.length;
+              if (size > expected) throw sizeError(size);
+              yield chunk;
+            }
+            if (size !== expected) throw sizeError(size);
+          }, fs.createWriteStream(tmpPath, { flags: 'r+', start: offset }));
+          return { end, total: reportedTotal, contentType: inboundHeader(response.headers, 'content-type') };
+        } finally {
+          stream.destroy();
+        }
+      }, `${label} ${range}`);
+      if (offset === 0) contentType = part.contentType;
+      total = part.total;
+      offset = part.end + 1;
+    } while (offset < total);
+    return { total, contentType };
   }
 
   private async handleReceiveEvent(

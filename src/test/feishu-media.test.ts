@@ -109,6 +109,7 @@ test('extractFeishuResources supports standalone messages and deduplicates post 
 
 type GetResource = BotClient['client']['im']['v1']['messageResource']['get'];
 type ResourceRequest = NonNullable<Parameters<GetResource>[0]>;
+type HttpRequest = Parameters<BotClient['client']['httpInstance']['request']>[0];
 
 function downloadResponse(bytes: Buffer | string, contentType?: string) {
   return {
@@ -116,6 +117,140 @@ function downloadResponse(bytes: Buffer | string, contentType?: string) {
     writeFile: async (dest: string) => fs.promises.writeFile(dest, bytes),
   };
 }
+
+function resourceError(code: number, msg: string, streamBody = true) {
+  const data = { code, msg };
+  return Object.assign(new Error('Request failed with status code 400'), {
+    response: { status: 400, data: streamBody ? Readable.from([JSON.stringify(data)]) : data },
+  });
+}
+
+function mockResourceHttp(
+  t: TestContext,
+  bot: BotClient,
+  respond: (range: string | undefined) => { headers: Record<string, string>; data: Readable },
+) {
+  t.mock.method(bot.client.tokenManager, 'getTenantAccessToken', async () => 'test-tenant-token');
+  const ranges: Array<string | undefined> = [];
+  t.mock.method(bot.client.httpInstance, 'request', async (request: HttpRequest) => {
+    assert.equal(request.url, `${bot.client.domain}/open-apis/im/v1/messages/om_range/resources/file-key`);
+    assert.equal(request.method, 'GET');
+    assert.equal(request.responseType, 'stream');
+    assert.deepEqual(request.params, { type: 'file' });
+    assert.equal(request.headers?.Authorization, 'Bearer test-tenant-token');
+    const range = request.headers?.Range as string | undefined;
+    ranges.push(range);
+    return respond(range);
+  });
+  return ranges;
+}
+
+test('an ordinary inbound file downloads once without Range', { timeout: 3000 }, async (t) => {
+  const inboundDir = tempDir(t);
+  const bot = new BotClient(botConfig(), 'feishu', { inboundDir });
+  const ranges = mockResourceHttp(t, bot, () => ({
+    headers: { 'content-type': 'application/pdf' },
+    data: Readable.from([Buffer.from('ordinary file')]),
+  }));
+  const { receive } = await connect(t, bot);
+  const message = await receive(event('om_range', 'file', { file_key: 'file-key' }));
+  const dest = message.text.match(/^\[飞书文件\] (.*\.pdf)$/)?.[1];
+  assert.ok(dest, message.text);
+  assert.equal(fs.readFileSync(dest, 'utf8'), 'ordinary file');
+  assert.deepEqual(ranges, [undefined]);
+  assert.deepEqual(fs.readdirSync(inboundDir), [path.basename(dest)]);
+});
+
+for (const streamBody of [true, false]) {
+  test(`234037 with a ${streamBody ? 'stream' : 'plain object'} body downloads by Range and retries an interrupted chunk`,
+    { timeout: 5000 }, async (t) => {
+      const inboundDir = tempDir(t);
+      const options = { inboundDir, inboundRangeChunkBytes: 4, maxInboundFileBytes: 11 };
+      const bot = new BotClient(botConfig(), 'feishu', options);
+      const bytes = Buffer.from('abcdefghijk');
+      let interruption = true;
+      let partialWritten = false;
+      const ranges = mockResourceHttp(t, bot, (range) => {
+        if (!range) throw resourceError(234037, 'Downloaded file size exceeds limit.', streamBody);
+        const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+        assert.ok(match);
+        const start = Number(match[1]);
+        const end = Math.min(Number(match[2]), bytes.length - 1);
+        const headers = { 'Content-Range': `Bytes ${start}-${end}/${bytes.length}`, 'Content-Type': start === 0 ? 'video/mp4' : 'application/pdf' };
+        if (start === 4 && interruption) {
+          interruption = false;
+          return { headers, data: Readable.from((async function* () {
+            yield bytes.subarray(start, start + 2);
+            const tmp = path.join(inboundDir, fs.readdirSync(inboundDir).find((name) => name.includes('.tmp-'))!);
+            while (fs.statSync(tmp).size !== start + 2) await delay(5, undefined, { signal: t.signal });
+            partialWritten = true;
+            throw Object.assign(new Error('connection interrupted'), { code: 'ECONNRESET' });
+          })()) };
+        }
+        return { headers, data: Readable.from([bytes.subarray(start, end + 1)]) };
+      });
+      const { receive } = await connect(t, bot);
+      const message = await receive(event('om_range', 'file', { file_key: 'file-key' }));
+      const dest = message.text.match(/^\[飞书文件\] (.*\.mp4)$/)?.[1];
+      assert.ok(dest, message.text);
+      assert.deepEqual(ranges, [undefined, 'bytes=0-3', 'bytes=4-7', 'bytes=4-7', 'bytes=8-10']);
+      assert.equal(partialWritten, true);
+      assert.deepEqual(fs.readFileSync(dest), bytes);
+      assert.deepEqual(fs.readdirSync(inboundDir), [path.basename(dest)]);
+    });
+}
+
+test('Range downloads reject files over FEISHU_MAX_INBOUND_FILE_BYTES and clean up', { timeout: 3000 }, async (t) => {
+  const inboundDir = tempDir(t);
+  const previous = process.env.FEISHU_MAX_INBOUND_FILE_BYTES;
+  process.env.FEISHU_MAX_INBOUND_FILE_BYTES = '8';
+  t.after(() => {
+    if (previous === undefined) delete process.env.FEISHU_MAX_INBOUND_FILE_BYTES;
+    else process.env.FEISHU_MAX_INBOUND_FILE_BYTES = previous;
+  });
+  const bot = new BotClient(botConfig(), 'feishu', { inboundDir });
+  const ranges = mockResourceHttp(t, bot, (range) => {
+    if (!range) throw resourceError(234037, 'Downloaded file size exceeds limit.');
+    return { headers: { 'content-range': 'bytes 0-8/9' }, data: Readable.from([Buffer.alloc(9)]) };
+  });
+  const { receive } = await connect(t, bot);
+  const message = await receive(event('om_range', 'file', { file_key: 'file-key' }));
+  assert.match(message.text, /下载失败.*9 字节.*上限 8 字节/);
+  assert.deepEqual(ranges, [undefined, 'bytes=0-16777215']);
+  assert.deepEqual(fs.readdirSync(inboundDir), []);
+});
+
+test('invalid Range responses fail after the first chunk and leave no partial file', { timeout: 3000 }, async (t) => {
+  for (const [contentRange, body, error] of [
+    ['bytes 5-7/8', 'fgh', /Content-Range/],
+    ['bytes 4-3/8', '', /Content-Range/],
+    ['bytes 4-7/0', 'efgh', /Content-Range/],
+    ['bytes 4-7/9', 'efgh', /Content-Range/],
+    ['bytes 4-8/8', 'efghi', /Content-Range/],
+    ['bytes 4-7/*', 'efgh', /Content-Range/],
+    ['bytes 4-7/8', 'ef', /分片字节数不符.*预期 4.*实际 2/],
+    ['bytes 4-7/8', 'efghi', /分片字节数不符.*预期 4.*实际 5/],
+  ] as const) {
+    await t.test(`${contentRange}, ${body.length} body bytes`, async (subtest) => {
+      const inboundDir = tempDir(subtest);
+      const options = { inboundDir, inboundRangeChunkBytes: 4 };
+      const bot = new BotClient(botConfig(), 'feishu', options);
+      const ranges = mockResourceHttp(subtest, bot, (range) => {
+        if (!range) throw resourceError(234037, 'Downloaded file size exceeds limit.');
+        if (range === 'bytes=0-3') {
+          return { headers: { 'content-range': 'bytes 0-3/8' }, data: Readable.from([Buffer.from('abcd')]) };
+        }
+        return { headers: { 'content-range': contentRange }, data: Readable.from([Buffer.from(body)]) };
+      });
+      const { receive } = await connect(subtest, bot);
+      const message = await receive(event('om_range', 'file', { file_key: 'file-key' }));
+      assert.match(message.text, /下载失败/);
+      assert.match(message.text, error);
+      assert.deepEqual(ranges, [undefined, 'bytes=0-3', 'bytes=4-7']);
+      assert.deepEqual(fs.readdirSync(inboundDir), []);
+    });
+  }
+});
 
 test('inbound WS events download each type and combine post text with media paths', { timeout: 3000 }, async (t) => {
   const inboundDir = tempDir(t);
@@ -230,6 +365,7 @@ test('inbound skips bot events and passes through download errors without leavin
   assert.equal(download.mock.callCount(), 0);
   const forbidden = await receive(event('om_denied', 'file', { file_key: 'forbidden', file_name: 'report.pdf' }));
   assert.equal(forbidden.text, '[飞书文件下载失败: report.pdf (缺少飞书应用权限 (code=99991672): no permission)]');
+  assert.equal(download.mock.callCount(), 1);
   const interrupted = await receive(event('om_bad', 'image', { image_key: 'broken' }));
   assert.equal(interrupted.text, '[飞书图片下载失败: broken (stream interrupted)]');
   assert.deepEqual(fs.readdirSync(inboundDir), []);
