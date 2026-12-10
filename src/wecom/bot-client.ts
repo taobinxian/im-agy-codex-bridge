@@ -259,7 +259,7 @@ export class WeComBotClient implements BotMessenger {
     const stream = this.activeStreams.get(messageId);
     if (!stream) return false;
     const isFinal = opts?.template === 'blue' || opts?.template === 'green' ||
-      opts?.template === 'red' || opts?.template === 'orange';
+      opts?.template === 'red' || opts?.template === 'orange' || opts?.template === 'grey';
     const rendered = renderMarkdown(markdown, opts, prefix);
     try {
       const client = this.getClient();

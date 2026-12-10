@@ -33,10 +33,11 @@ import {
   AppendOnlyProgressLog,
   describeFriendlyAction,
   formatElapsedDuration,
+  renderFriendlyErrorCard,
   renderFriendlyProgressBody,
 } from '../progress.js';
 import { AgyStreamAccumulator, buildAgyPrompt } from '../runners/agy-runner.js';
-import { runChildProcess, type RunnerProgress } from '../runners/process-utils.js';
+import { parsePsCpuTimeSeconds, runChildProcess, type RunnerProgress } from '../runners/process-utils.js';
 import { StateStore } from '../state.js';
 import { normalizeTelegramUpdate } from '../telegram/bot-client.js';
 import { markdownToTelegramHtml } from '../telegram/format.js';
@@ -45,6 +46,36 @@ test('formatElapsedDuration rounds and formats seconds, minutes, and hours in Ch
   const cases = [[-5, '0秒'], [0, '0秒'], [42, '42秒'], [59.6, '1分钟'], [120, '2分钟'],
     [93, '1分33秒'], [3600, '1小时'], [7261, '2小时1分']] as const;
   for (const [seconds, expected] of cases) assert.equal(formatElapsedDuration(seconds), expected);
+});
+
+test('renderFriendlyErrorCard keeps raw diagnostics in technical cards and gives friendly recovery guidance', () => {
+  const input = { style: 'friendly', botName: 'Codex', elapsedSec: 93, lastStage: '  核对订单  ' } as const;
+  assert.deepEqual(renderFriendlyErrorCard({ ...input, rawError: '任务已被用户通过 /stop 中断。' }), {
+    body: '⏹️ **任务已按你的指令取消**\n\n> 取消前停在：核对订单',
+    footer: '⏹️ 已取消 · 用时 1分33秒', template: 'grey',
+  });
+  const idle = renderFriendlyErrorCard({ ...input, chatType: 'group', rawError: 'Codex 执行超时（连续 90s 无任何输出）' });
+  assert.equal(idle.template, 'orange');
+  assert.equal(idle.footer, '⏱️ 已超时暂停 · 用时 1分33秒');
+  assert.match(idle.body, /等待超时，已自动暂停[\s\S]+中止前停在：核对订单[\s\S]+回复 `@Codex 继续` 即可接着处理/);
+  const wall = renderFriendlyErrorCard({ ...input, chatType: 'p2p', lastStage: ' ', queuedAfter: 2, rawError: '执行超时（总耗时超过 120s 上限）' });
+  assert.equal(wall.template, 'orange');
+  assert.equal(wall.footer, idle.footer);
+  assert.match(wall.body, /耗时超过上限，已自动暂停[\s\S]+直接回复「继续」即可接着处理。\n\n📌 队列里还有 \*\*2\*\* 条待处理消息/);
+  assert.doesNotMatch(wall.body, /中止前停在|@Codex/);
+
+  const rawError = `\n 未找到   工作目录\n\n ${'x'.repeat(350)} \n`;
+  const failure = renderFriendlyErrorCard({ ...input, rawError });
+  assert.equal(failure.template, 'red');
+  assert.equal(failure.footer, '❌ 执行异常 · 用时 1分33秒');
+  assert.match(failure.body, /Codex 处理任务时遇到异常[\s\S]+发生阶段：核对订单[\s\S]+发送 `\/status`/);
+  const summary = /^> 错误摘要：(.*)$/m.exec(failure.body)?.[1];
+  assert.equal(summary?.length, 300);
+  assert.match(summary ?? '', /^未找到 工作目录 x+\.\.\.$/);
+  assert.deepEqual(renderFriendlyErrorCard({ ...input, rawError, style: 'technical', queuedAfter: 2 }), {
+    body: `❌ **Codex 执行出错**：\n\n\`\`\`text\n${rawError}\n\`\`\``,
+    footer: '❌ 失败 · 用时 1分33秒', template: 'red',
+  });
 });
 
 test('describeFriendlyAction classifies tools and shell hints without revealing their raw details', () => {
@@ -542,6 +573,17 @@ test('Orchestrator handles /status once across both bots via shared messageId de
   }
 });
 
+test('parsePsCpuTimeSeconds handles ps CPU times with and without days, hours, and fractions', () => {
+  const cases = {
+    ' 02:15 ': 135, '2:15.25': 135.25, '65:05.50': 3905.5, '01:02:03': 3723,
+    '01:02:03.50': 3723.5, '2-01:02:03': 176523, '2-01:02:03.75': 176523.75,
+    '': 0, '01:60': 0, '02:60:12': 0, '2-24:00:00': 0, '1-02:15': 0, '01:02.01junk': 0,
+  };
+  for (const [raw, expected] of Object.entries(cases)) {
+    assert.equal(parsePsCpuTimeSeconds(raw), expected, raw);
+  }
+});
+
 test('runChildProcess idle watchdog keeps active processes alive and kills truly silent stalls', async () => {
   const activeRes = await runChildProcess(
     process.execPath,
@@ -570,6 +612,73 @@ test('runChildProcess idle watchdog keeps active processes alive and kills truly
   );
   assert.equal(stalledRes.timedOut, true);
   assert.equal(stalledRes.timeoutKind, 'idle');
+});
+
+test('runChildProcess extends only while active and within the idle extension limit', async (t) => {
+  for (const [name, maxIdleExtensions, checksBeforeStall, expectedCount] of [
+    ['configured extension limit', 2, Infinity, 2],
+    ['default extension limit', undefined, Infinity, 3],
+    ['activity stops', 3, 1, 1],
+  ] as const) {
+    await t.test(name, async () => {
+      let checks = 0;
+      const extensions: number[] = [];
+      const result = await runChildProcess(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+        cwd: os.tmpdir(), timeoutMs: 3000, idleTimeoutMs: 70, maxIdleExtensions,
+        checkActivity: async () => ++checks <= checksBeforeStall,
+        onIdleExtended: (count) => extensions.push(count),
+      });
+      assert.deepEqual(extensions, Array.from({ length: expectedCount }, (_, i) => i + 1));
+      assert.equal(checks, expectedCount + (name === 'activity stops' ? 1 : 0));
+      assert.equal(result.timedOut, true);
+      assert.equal(result.timeoutKind, 'idle');
+    });
+  }
+});
+
+test('runChildProcess resets idle extension counts on stdout', async () => {
+  let pid = 0;
+  const extensions: number[] = [];
+  const script = `process.on('SIGUSR2', () => console.log('progress')); console.log('ready'); setInterval(() => {}, 1000);`;
+  const result = await runChildProcess(process.execPath, ['-e', script], {
+    cwd: os.tmpdir(), timeoutMs: 5000, idleTimeoutMs: 250, maxIdleExtensions: 1,
+    checkActivity: (childPid) => { pid = childPid; return true; },
+    onIdleExtended: (count) => {
+      extensions.push(count);
+      if (extensions.length === 1) process.kill(pid, 'SIGUSR2');
+    },
+  });
+  assert.equal(result.stdout, 'ready\nprogress\n');
+  assert.deepEqual(extensions, [1, 1]);
+  assert.equal(result.timeoutKind, 'idle');
+});
+
+test('runChildProcess preserves wall and abort deadlines during idle activity checks', async () => {
+  const wall = await runChildProcess(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+    cwd: os.tmpdir(), timeoutMs: 200, idleTimeoutMs: 60, checkActivity: () => true,
+  });
+  assert.equal(wall.timeoutKind, 'wall');
+
+  const controller = new AbortController();
+  let startCheck!: () => void;
+  let finishCheck!: (active: boolean) => void;
+  const checking = new Promise<void>((resolve) => { startCheck = resolve; });
+  const activity = new Promise<boolean>((resolve) => { finishCheck = resolve; });
+  const extensions: number[] = [];
+  const running = runChildProcess(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+    cwd: os.tmpdir(), timeoutMs: 3000, idleTimeoutMs: 60, signal: controller.signal,
+    checkActivity: () => { startCheck(); return activity; },
+    onIdleExtended: (count) => extensions.push(count),
+  });
+  // The child must close while the activity check is still unresolved.
+  await Promise.race([checking, running]);
+  controller.abort();
+  const aborted = await running;
+  finishCheck(true);
+  await activity;
+  assert.equal(aborted.aborted, true);
+  assert.equal(aborted.timedOut, false);
+  assert.deepEqual(extensions, []);
 });
 
 test('Orchestrator does not relay @Codex inside 1-on-1 p2p DM chats', async () => {
@@ -987,7 +1096,8 @@ test('Orchestrator caps intermediate patches and falls back to sendMarkdownCard 
     for (const patch of agyBot.patches.slice(0, 2)) {
       assert.match(patch.opts?.footer ?? '', /^⏱️ 已用时 \d+秒 · 发送 `\/stop` 可取消$/);
     }
-    assert.ok(agyBot.patches.some((p) => p.opts?.footer?.includes('任务仍在后台处理中，完成后将发新消息通知')));
+    assert.match(agyBot.patches[2].opts?.footer ?? '',
+      /^⏳ 已进入后台持续处理（当前已用时 \d+秒）· 暂停本卡实时刷新，完成后将发新消息通知 · 发送 `\/stop` 可取消$/);
     // Initial progress card + fallback new final card = 2 sent messages
     assert.equal(agyBot.sent.length, 2);
     assert.equal(agyBot.sent[0].text, '⏳ 已收到，正在思考和准备处理...');
@@ -1056,6 +1166,95 @@ test('Orchestrator sends a fresh final notification card when elapsed >= finalNe
     assert.match(archivedProgress?.opts?.footer ?? '', /^⏱️ 用时 \d+秒$/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Orchestrator sends fresh error cards for long turns and finalizes short and DingTalk turns in place', async (t) => {
+  for (const scenario of [
+    { name: 'long failure with a queued turn', channel: 'feishu', threshold: 15, seconds: 15, fresh: true, queued: true },
+    { name: 'short failure', channel: 'feishu', threshold: 15, seconds: 2, fresh: false },
+    { name: 'DingTalk long failure', channel: 'dingtalk', threshold: 0, seconds: 120, fresh: false },
+    { name: 'failed patch fallback', channel: 'feishu', threshold: 15, seconds: 2, fresh: true, patchFails: true },
+  ] as const) {
+    await t.test(scenario.name, { timeout: 3000 }, async (subtest) => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-error-card-'));
+      const config = createTestConfig(tmpDir);
+      if (scenario.channel === 'dingtalk') {
+        config.dingtalk = {
+          singleBotMode: true, defaultBotId: 'agy', agyBotName: 'Antigravity', codexBotName: 'Codex',
+          cardContentKey: 'content', allowedChatIds: new Set(), allowedUserIds: new Set(),
+        };
+      }
+      const stateStore = new StateStore(config.stateFile, tmpDir);
+      subtest.after(async () => {
+        await stateStore.save();
+        fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+      });
+      let now = Date.now();
+      subtest.mock.method(Date, 'now', () => now);
+      const agyBot = new MockBotMessenger('agy', 'ou_agy_bot', 'Antigravity', scenario.channel);
+      agyBot.patchShouldFail = 'patchFails' in scenario;
+      let start!: () => void;
+      let release!: () => void;
+      let finish!: () => void;
+      const started = new Promise<void>((resolve) => { start = resolve; });
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      const finished = new Promise<void>((resolve) => { finish = resolve; });
+      const queued = 'queued' in scenario;
+      let remaining = queued ? 2 : 1;
+      subtest.mock.method(agyBot, 'removeReaction', async () => {
+        if (--remaining === 0) finish();
+      });
+      const orchestrator = new Orchestrator({
+        config, stateStore, agyBot, codexBot: new MockBotMessenger('codex', 'ou_codex_bot', 'Codex', scenario.channel),
+        finalNewMessageAfterSec: scenario.threshold,
+        agyRunner: {
+          async run(input) {
+            if (input.prompt === '排队任务') return { replyText: '排队任务完成' };
+            input.onProgress?.({ focus: '核对订单', steps: [{ title: '准备数据', status: 'in_progress' }] });
+            start();
+            await released;
+            now += scenario.seconds * 1000;
+            throw new Error('执行超时（连续 120s 无任何输出，判定卡死并自动终止）');
+          },
+        },
+      });
+      const message: IncomingMessage = {
+        channel: scenario.channel, botId: 'agy', messageId: 'user_failure', chatId: 'error-chat', chatType: 'group',
+        senderType: 'user', senderOpenId: 'human', messageType: 'text', text: '处理订单', mentionedSelf: true, mentions: [],
+      };
+      try {
+        await orchestrator.handleIncomingMessage(message);
+        await started;
+        if (queued) {
+          await orchestrator.handleIncomingMessage({ ...message, messageId: 'user_queued', text: '排队任务' });
+        }
+      } finally {
+        release();
+      }
+      await finished;
+
+      const initialId = agyBot.sent[0].id;
+      const fresh = agyBot.sent.find((m) => m.text.includes('等待超时'));
+      const patched = agyBot.patches.find((p) => p.messageId === initialId && p.markdown.includes('等待超时'));
+      assert.equal(Boolean(fresh), scenario.fresh);
+      assert.equal(Boolean(patched), !scenario.fresh || 'patchFails' in scenario);
+      if (fresh) assert.equal(fresh.replyTo, 'user_failure');
+      const body = fresh?.text ?? patched?.markdown ?? '';
+      assert.match(body, /中止前停在：核对订单/);
+      assert.match(body, /回复 `@Antigravity 继续`/);
+      assert.equal(body.includes('队列里还有 **1** 条待处理消息'), queued);
+      const footer = fresh?.footer ?? patched?.opts?.footer;
+      assert.match(footer ?? '', /^⏱️ 已超时暂停 · 用时 /);
+      if (patched) assert.equal(patched.opts?.template, 'orange');
+
+      const archive = agyBot.patches.find((p) => p.messageId === initialId && p.markdown.includes('详细原因与恢复建议'));
+      assert.equal(Boolean(archive), scenario.fresh && !('patchFails' in scenario));
+      if (archive) {
+        assert.equal(archive.markdown, '⚠️ 本次任务已中止，详细原因与恢复建议见下方新消息。');
+        assert.deepEqual(archive.opts, { footer, template: 'orange' });
+      }
+    });
   }
 });
 
@@ -1326,9 +1525,9 @@ test('Orchestrator shows friendly progress and queue notices by default', async 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-queue-live-'));
   let now = Date.now();
   t.mock.method(Date, 'now', () => now);
+  const config = createTestConfig(tmpDir, 2);
+  const stateStore = new StateStore(config.stateFile, tmpDir);
   try {
-    const config = createTestConfig(tmpDir, 2);
-    const stateStore = new StateStore(config.stateFile, tmpDir);
     const agyBot = new MockBotMessenger('agy', 'ou_agy_bot', 'Antigravity');
     const codexBot = new MockBotMessenger('codex', 'ou_codex_bot', 'Codex');
 
@@ -1369,7 +1568,7 @@ test('Orchestrator shows friendly progress and queue notices by default', async 
       progressPatchIntervalMs: 500,
     });
 
-    await orchestrator.handleIncomingMessage({
+    const message: IncomingMessage = {
       botId: 'agy',
       messageId: 'om_q_1',
       chatId: 'oc_chat_q',
@@ -1378,26 +1577,16 @@ test('Orchestrator shows friendly progress and queue notices by default', async 
       senderOpenId: 'ou_human_1',
       senderUnionId: 'on_human_1',
       messageType: 'text',
-      text: '重活任务',
+      text: '  重活任务\n\t0123456789012345678901234567890123  ',
       mentionedSelf: true,
       mentions: [],
-    });
+    };
+    await orchestrator.handleIncomingMessage(message);
     await flushMicrotasks(10);
 
-    await orchestrator.handleIncomingMessage({
-      botId: 'agy',
-      messageId: 'om_q_2',
-      chatId: 'oc_chat_q',
-      chatType: 'p2p',
-      senderType: 'user',
-      senderOpenId: 'ou_human_1',
-      senderUnionId: 'on_human_1',
-      messageType: 'text',
-      text: '啥进度了',
-      mentionedSelf: true,
-      mentions: [],
-    });
-    await flushMicrotasks(10);
+    for (let i = 2; i <= 4; i += 1) {
+      await orchestrator.handleIncomingMessage({ ...message, messageId: `om_q_${i}`, text: `后续任务 ${i}` });
+    }
 
     const livePatch = agyBot.patches[0];
     releaseFirst();
@@ -1408,13 +1597,18 @@ test('Orchestrator shows friendly progress and queue notices by default', async 
     assert.doesNotMatch(livePatch.markdown, /edit_file|revise_all\.py|🔧/);
     assert.equal(livePatch.opts?.footer, '⏱️ 已用时 1分33秒 · 发送 `/stop` 可取消');
 
-    const queueCard = agyBot.sent.find((m) => m.text.includes('前面有 **1** 个任务执行中'));
+    const queueCard = agyBot.sent.find((m) => m.replyTo === 'om_q_2');
     assert.ok(queueCard);
-    assert.match(queueCard.text, /已为你排队（发送 `\/stop` 可取消当前任务）/);
-    assert.match(queueCard.text, /当前任务进展：已用时 1分33秒.*正在整理和编写内容/);
+    assert.match(queueCard.text, /前面有 \*\*1 个任务正在处理\*\*，已为你排队（发送 `\/stop` 可取消当前任务）/);
+    const activeSummary = /当前任务进展：已用时 1分33秒 · 「重活任务 01234567890123456789012\.\.\.」.*正在整理和编写内容/;
+    assert.match(queueCard.text, activeSummary);
     assert.doesNotMatch(queueCard.text, /最近工具|edit_file|revise_all\.py/);
+    const fourthNotice = agyBot.sent.find((m) => m.replyTo === 'om_q_4')?.text ?? '';
+    assert.match(fourthNotice, /前面还有 \*\*3\*\* 个任务（1 个处理中，2 个排队中）/);
+    assert.match(fourthNotice, activeSummary);
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await stateStore.save();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
 
@@ -1566,32 +1760,32 @@ test('AppendOnlyProgressLog maintains strict prefix monotonicity across friendly
     /✅ 已完成：导出PDF · 1分35秒\n\n↳ 正在生成文档与页面 · 1分35秒\n\n✍️ 正在整理最终回复\.\.\. · 1分35秒\n\n> 💡 任务较复杂/,
   );
 
-  // Short quiet heartbeat emits nothing (<30s); >=30s quiet heartbeat emits once with active focus.
-  assertAdvanced({
+  const quiet = (elapsedSec: number, expectChanged: boolean, focus = '正在导出四份打印版PDF') => assertAdvanced({
     style: 'friendly',
-    focus: '正在导出四份打印版PDF',
+    focus,
     steps: [{ title: '核对错题', status: 'done' }, { title: '导出PDF', status: 'done' }],
     toolEvents: ['write_file (/tmp/a.pdf)'],
     partialText: '已完成所有导出',
-    elapsedSec: 115,
-    nowMs: startedAt + 115_000,
-  }, false);
-  const keepAlive = assertAdvanced({
-    style: 'friendly',
-    focus: '正在导出四份打印版PDF',
-    steps: [{ title: '核对错题', status: 'done' }, { title: '导出PDF', status: 'done' }],
-    toolEvents: ['write_file (/tmp/a.pdf)'],
-    partialText: '已完成所有导出',
-    elapsedSec: 126,
-    nowMs: startedAt + 126_000,
-  }, true);
-  assert.match(keepAlive, /⏱️ 仍在推进「正在导出四份打印版PDF」· 已用时 2分6秒$/);
+    elapsedSec,
+    nowMs: startedAt + elapsedSec * 1000,
+  }, expectChanged);
+  quiet(154, false);
+  const keepAlive = quiet(155, true);
+  assert.match(keepAlive, /⏱️ 仍在推进「正在导出四份打印版PDF」· 已用时 2分35秒$/);
   assert.doesNotMatch(keepAlive, /^- /m);
+  quiet(274, false);
+  assert.match(quiet(275, true), /⏱️ 后台仍在持续处理，完成后会自动更新结果 · 已用时 4分35秒$/);
+  quiet(574, false);
+  assert.match(quiet(575, true), /⏱️ 后台仍在持续处理，完成后会自动更新结果 · 已用时 9分35秒$/);
+  quiet(875, false);
+  quiet(900, true, '正在核对导出的文件');
+  quiet(959, false, '正在核对导出的文件');
+  assert.match(quiet(960, true, '正在核对导出的文件'), /⏱️ 仍在推进「正在核对导出的文件」· 已用时 16分钟$/);
 
-  const capped = log.appendCapNotice(225);
+  const capped = log.appendCapNotice(965);
   assert.ok(capped.startsWith(prev));
-  assert.match(capped, /> ⏱️ 任务仍在后台处理中，完成后将直接更新最终结果 · 已用时 3分45秒$/);
-  assert.equal(log.appendCapNotice(230), capped);
+  assert.match(capped, /> ⏱️ 任务仍在后台处理中，完成后将直接更新最终结果 · 已用时 16分5秒$/);
+  assert.equal(log.appendCapNotice(970), capped);
 
   // Technical mode also strictly appends raw tool events without overwriting history.
   const techLog = new AppendOnlyProgressLog(startedAt);

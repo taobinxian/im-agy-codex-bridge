@@ -1,4 +1,7 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 export interface SpawnResult {
   exitCode: number | null;
@@ -17,6 +20,9 @@ export interface SpawnOptions {
   env?: NodeJS.ProcessEnv;
   onStdoutLine?: (line: string) => void;
   onStderrLine?: (line: string) => void;
+  checkActivity?: (pid: number) => Promise<boolean> | boolean;
+  onIdleExtended?: (extensionCount: number) => void;
+  maxIdleExtensions?: number;
 }
 
 export type ProgressStepStatus = 'pending' | 'in_progress' | 'done' | 'skipped' | 'failed';
@@ -32,6 +38,31 @@ export interface RunnerProgress {
   statusLine?: string;
   focus?: string;
   steps?: ProgressStep[];
+}
+
+export function parsePsCpuTimeSeconds(raw: string): number {
+  const match = /^(?:(?:(\d+)-)?(\d+):)?(\d+):([0-5]\d(?:\.\d{2})?)$/.exec(raw.trim());
+  if (!match) return 0;
+  const [, days, hours, minutes, seconds] = match;
+  if ((days && Number(hours) >= 24) || (hours && Number(minutes) >= 60)) return 0;
+  const total = Number(days ?? 0) * 86400 + Number(hours ?? 0) * 3600 + Number(minutes) * 60 + Number(seconds);
+  return Number.isFinite(total) ? total : 0;
+}
+
+async function sampleProcessGroupCpuSec(pgid: number): Promise<number | null> {
+  try {
+    const { stdout } = await execFileAsync('ps', ['-eo', 'pid=,pgid=,stat=,cputime='], { timeout: 2000 });
+    let total: number | null = null;
+    for (const line of stdout.split('\n')) {
+      const [, pgidCol, statCol, cpuCol] = line.trim().split(/\s+/);
+      if (Number(pgidCol) === pgid && statCol && cpuCol && !statCol.startsWith('Z')) {
+        total = (total ?? 0) + parsePsCpuTimeSeconds(cpuCol);
+      }
+    }
+    return total;
+  } catch {
+    return null;
+  }
 }
 
 function killProcessTree(pid: number | undefined, sig: NodeJS.Signals): void {
@@ -86,6 +117,9 @@ export function runChildProcess(
     let forceKillTimer: NodeJS.Timeout | undefined;
     let timeoutTimer: NodeJS.Timeout | undefined;
     let idleTimer: NodeJS.Timeout | undefined;
+    let idleExtensions = 0;
+    let idleTimerToken = 0;
+    let baselineCpuSec: number | null = null;
 
     const cleanup = () => {
       if (timeoutTimer) clearTimeout(timeoutTimer);
@@ -97,6 +131,7 @@ export function runChildProcess(
     };
 
     const terminateChild = () => {
+      if (forceKillTimer) return;
       killProcessTree(child.pid, 'SIGTERM');
       forceKillTimer = setTimeout(() => {
         killProcessTree(child.pid, 'SIGKILL');
@@ -115,6 +150,7 @@ export function runChildProcess(
 
     if (options.timeoutMs > 0) {
       timeoutTimer = setTimeout(() => {
+        if (settled || aborted || timedOut) return;
         timedOut = true;
         timeoutKind = 'wall';
         terminateChild();
@@ -122,10 +158,44 @@ export function runChildProcess(
       timeoutTimer.unref();
     }
 
-    const armIdleTimer = () => {
+    const armIdleTimer = (resetExtensions = true) => {
       if (idleTimer) clearTimeout(idleTimer);
+      const token = ++idleTimerToken;
+      if (resetExtensions) idleExtensions = 0;
       if (options.idleTimeoutMs && options.idleTimeoutMs > 0 && !settled) {
-        idleTimer = setTimeout(() => {
+        if (resetExtensions && !options.checkActivity && child.pid) {
+          baselineCpuSec = null;
+          void sampleProcessGroupCpuSec(child.pid).then((sample) => {
+            if (token === idleTimerToken && !settled) baselineCpuSec = sample;
+          });
+        }
+
+        const isStale = () => settled || aborted || timedOut || token !== idleTimerToken;
+        idleTimer = setTimeout(async () => {
+          if (isStale()) return;
+          const maxExt = options.maxIdleExtensions ?? 3;
+          if (idleExtensions < maxExt && child.pid) {
+            let currentCpu: number | null = null;
+            let active = false;
+            if (options.checkActivity) {
+              try {
+                active = Boolean(await options.checkActivity(child.pid));
+              } catch {
+                // A failed activity check cannot extend the idle deadline.
+              }
+            } else {
+              currentCpu = await sampleProcessGroupCpuSec(child.pid);
+              active = baselineCpuSec !== null && currentCpu !== null && currentCpu > baselineCpuSec + 0.5;
+            }
+            if (isStale()) return;
+            if (active) {
+              idleExtensions += 1;
+              if (currentCpu !== null) baselineCpuSec = currentCpu;
+              options.onIdleExtended?.(idleExtensions);
+              if (!isStale()) armIdleTimer(false);
+              return;
+            }
+          }
           timedOut = true;
           timeoutKind = 'idle';
           terminateChild();
@@ -136,7 +206,7 @@ export function runChildProcess(
     armIdleTimer();
 
     const pushChunk = (chunk: string, isStderr: boolean) => {
-      armIdleTimer();
+      armIdleTimer(true);
       if (isStderr) {
         stderr += chunk;
         if (options.onStderrLine) {

@@ -138,7 +138,7 @@ function buildTimeoutMessage(
 ): string {
   const reason =
     timeoutKind === 'idle'
-      ? `连续 ${config.idleTimeoutSec}s 无任何输出/进度事件，判定进程卡死已中断`
+      ? `连续 ${config.idleTimeoutSec}s 无任何输出/进度事件，判定进程卡死并自动终止`
       : `总耗时超过 ${config.taskTimeoutSec}s 上限`;
 
   const trimmed = partialText.trim();
@@ -266,6 +266,7 @@ export class CodexRunner {
       timeoutMs: wallTimeoutMs,
       idleTimeoutMs: this.config.idleTimeoutSec * 1000,
       signal: input.signal,
+      onIdleExtended: () => input.onProgress?.({ statusLine: '后台子任务仍在运行中，继续等待完成...' }),
       onStdoutLine: (rawLine) => {
         const line = rawLine.trim();
         if (!line.startsWith('{')) return;

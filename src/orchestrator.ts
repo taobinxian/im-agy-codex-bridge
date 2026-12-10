@@ -24,6 +24,7 @@ import {
   AppendOnlyProgressLog,
   describeFriendlyAction,
   formatElapsedDuration,
+  renderFriendlyErrorCard,
   renderFriendlyProgressBody,
 } from './progress.js';
 import { AgyRunner, type AgyRunInput, type AgyRunResult } from './runners/agy-runner.js';
@@ -66,6 +67,7 @@ interface ActiveTurnHandle {
   chatId: string;
   progressMsgId?: string;
   startedAt: number;
+  promptExcerpt: string;
   statusLine: string;
   lastToolEvent?: string;
   focusText?: string;
@@ -558,6 +560,9 @@ export class Orchestrator {
       if (turn.queueKey === queueKey) {
         const elapsedSec = Math.max(1, Math.round((Date.now() - turn.startedAt) / 1000));
         const parts = [`已用时 ${formatElapsedDuration(elapsedSec)}`];
+        if (turn.promptExcerpt) {
+          parts.push(`「${turn.promptExcerpt}」`);
+        }
         if (turn.statusLine) {
           parts.push(turn.statusLine);
         }
@@ -581,8 +586,11 @@ export class Orchestrator {
     if (ahead > 0) {
       const bot = this.bots[params.targetBot];
       const liveSummary = this.formatActiveTurnSummary(queueKey);
+      const aheadSummary = ahead === 1
+        ? '前面有 **1 个任务正在处理**'
+        : `前面还有 **${ahead}** 个任务（1 个处理中，${ahead - 1} 个排队中）`;
       const queueLines = [
-        `⏳ 已收到，前面有 **${ahead}** 个任务执行中，已为你排队（发送 \`/stop\` 可取消当前任务）。`,
+        `⏳ 已收到，${aheadSummary}，已为你排队（发送 \`/stop\` 可取消当前任务）。`,
       ];
       if (liveSummary) {
         queueLines.push(`> 当前任务进展：${liveSummary}`);
@@ -624,11 +632,13 @@ export class Orchestrator {
     let progressMsgId: string | undefined;
 
     const turnId = `${activeKey}:${startedAt}:${Math.random().toString(36).slice(2, 8)}`;
+    const prompt = params.prompt.replace(/\s+/g, ' ').trim();
     const activeTurn: ActiveTurnHandle = {
       queueKey: activeKey,
       bot,
       chatId: params.chatId,
       startedAt,
+      promptExcerpt: prompt.length > 28 ? `${prompt.slice(0, 28)}...` : prompt,
       statusLine: '正在思考与分析任务...',
       controller,
     };
@@ -829,7 +839,7 @@ export class Orchestrator {
             .then(async () => {
               if (finished) return;
               await bot.updateMarkdownCard(targetId, body, {
-                footer: `⏱️ 已用时 ${duration} · 任务仍在后台处理中${this.channel === 'wecom' ? '' : '，完成后将发新消息通知'} · 发送 \`/stop\` 可取消`,
+                footer: `⏳ 已进入后台持续处理（当前已用时 ${duration}）· 暂停本卡实时刷新，${this.channel === 'wecom' ? '请稍候' : '完成后将发新消息通知'} · 发送 \`/stop\` 可取消`,
                 template: 'wathet',
               });
             })
@@ -1138,23 +1148,39 @@ export class Orchestrator {
 
       const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
       const msgText = err instanceof Error ? err.message : String(err);
-      const errCardText = `❌ **${bot.displayName} 执行出错**：\n\n\`\`\`text\n${msgText}\n\`\`\``;
-      const errFooter = `❌ 失败 · 用时 ${formatElapsedDuration(elapsedSec)}`;
+      const lastToolEvent = toolEvents.at(-1);
+      const lastStage = focusText || progressSteps?.find((step) => step.status === 'in_progress')?.title
+        || (lastToolEvent ? (this.progressStyle === 'friendly' ? describeFriendlyAction(lastToolEvent) : lastToolEvent) : undefined)
+        || statusLine || undefined;
+      const queuedAfter = Math.max(0, (this.pendingCounts.get(activeKey) ?? 1) - 1);
+      const errCard = renderFriendlyErrorCard({
+        style: this.progressStyle, botName: bot.displayName, rawError: msgText, elapsedSec,
+        lastStage, chatType: params.chatType, queuedAfter,
+      });
+      const shouldSendFreshError = Boolean(
+        this.finalNewMessageAfterSec > 0 && elapsedSec >= this.finalNewMessageAfterSec,
+      );
 
-      const patchedErr = supportsCardEdit && progressMsgId
-        ? await bot.updateMarkdownCard(progressMsgId, errCardText, {
-            footer: errFooter,
-            template: 'red',
-          })
+      const patchedErr = !shouldSendFreshError && supportsCardEdit && progressMsgId
+        ? await bot.updateMarkdownCard(progressMsgId, errCard.body, {
+            footer: errCard.footer,
+            template: errCard.template,
+          }).catch(() => false)
         : false;
 
       if (!patchedErr) {
-        const sentIds = await bot.sendMarkdownCard(params.chatId, errCardText, {
+        const sentIds = await bot.sendMarkdownCard(params.chatId, errCard.body, {
           replyToMessageId: params.replyToMessageId,
-          footer: errFooter,
-          template: 'red',
+          footer: errCard.footer,
+          template: errCard.template,
         });
         this.markSentMessageIds(sentIds);
+        if (shouldSendFreshError && supportsCardEdit && progressMsgId) {
+          void bot.updateMarkdownCard(progressMsgId, '⚠️ 本次任务已中止，详细原因与恢复建议见下方新消息。', {
+            footer: errCard.footer,
+            template: errCard.template === 'grey' ? 'grey' : 'orange',
+          }).catch(() => undefined);
+        }
       }
     } finally {
       finished = true;

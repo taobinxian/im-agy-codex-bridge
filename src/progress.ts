@@ -1,3 +1,4 @@
+import type { ProgressStyle } from './config.js';
 import type { ProgressStep } from './runners/process-utils.js';
 
 export function formatElapsedDuration(elapsedSec: number): string {
@@ -11,6 +12,74 @@ export function formatElapsedDuration(elapsedSec: number): string {
   const hours = Math.floor(sec / 3600);
   const mins = Math.floor((sec % 3600) / 60);
   return mins === 0 ? `${hours}小时` : `${hours}小时${mins}分`;
+}
+
+export interface FriendlyErrorCardInput {
+  style: ProgressStyle;
+  botName: string;
+  rawError: string;
+  elapsedSec: number;
+  lastStage?: string;
+  chatType?: 'p2p' | 'group';
+  queuedAfter?: number;
+}
+
+export interface FriendlyErrorCardResult {
+  body: string;
+  footer: string;
+  template: 'red' | 'orange' | 'grey';
+}
+
+export function renderFriendlyErrorCard(input: FriendlyErrorCardInput): FriendlyErrorCardResult {
+  const { botName, rawError, chatType, queuedAfter = 0 } = input;
+  const duration = formatElapsedDuration(input.elapsedSec);
+  if (input.style === 'technical') {
+    return {
+      body: `❌ **${botName} 执行出错**：\n\n\`\`\`text\n${rawError}\n\`\`\``,
+      footer: `❌ 失败 · 用时 ${duration}`,
+      template: 'red',
+    };
+  }
+
+  const lastStage = input.lastStage?.trim();
+  const resumeHint = chatType === 'group'
+    ? `回复 \`@${botName} 继续\` 即可接着处理`
+    : '直接回复「继续」即可接着处理';
+  const timeout = /超时/.test(rawError);
+  const idleTimeout = timeout && /(无任何输出|无输出|判定.*卡死|idle)/i.test(rawError);
+  const wallTimeout = timeout && /(总耗时超过|超过.*上限)/.test(rawError);
+  const lines: string[] = [];
+  let footer: string;
+  let template: FriendlyErrorCardResult['template'];
+
+  if (/\/stop|已中断|已被用户/i.test(rawError)) {
+    lines.push('⏹️ **任务已按你的指令取消**');
+    if (lastStage) lines.push(`> 取消前停在：${lastStage}`);
+    footer = `⏹️ 已取消 · 用时 ${duration}`;
+    template = 'grey';
+  } else if (idleTimeout || wallTimeout) {
+    if (idleTimeout) {
+      lines.push('⏱️ **当前任务等待超时，已自动暂停**', '后台长时间未返回新进展，为避免一直卡住已自动中止。');
+    } else {
+      lines.push('⏱️ **当前任务耗时超过上限，已自动暂停**', '单次任务运行时间达到上限，已自动暂停并保留当前进度。');
+    }
+    if (lastStage) lines.push(`> 中止前停在：${lastStage}`);
+    const retryHint = idleTimeout ? '（若任务较重，也可拆分后重试）' : '';
+    lines.push(`💡 会话上下文已保留，${resumeHint}${retryHint}。`);
+    footer = `⏱️ 已超时暂停 · 用时 ${duration}`;
+    template = 'orange';
+  } else {
+    const summary = rawError.trim().replace(/\s+/g, ' ');
+    const conciseError = summary.length > 300 ? `${summary.slice(0, 297).trimEnd()}...` : summary;
+    lines.push(`❌ **${botName} 处理任务时遇到异常**`);
+    if (lastStage) lines.push(`> 发生阶段：${lastStage}`);
+    lines.push(`> 错误摘要：${conciseError}`, '💡 可以重试该指令，或发送 `/status` 检查当前环境。');
+    footer = `❌ 执行异常 · 用时 ${duration}`;
+    template = 'red';
+  }
+
+  if (queuedAfter > 0) lines.push(`📌 队列里还有 **${queuedAfter}** 条待处理消息，稍后会自动接着执行。`);
+  return { body: lines.join('\n\n'), footer, template };
 }
 
 export function describeFriendlyAction(rawToolEvent: string): string {
@@ -96,7 +165,9 @@ export function renderFriendlyProgressBody(opts: {
 }
 
 export const APPEND_ONLY_INITIAL_PROGRESS = '> ✨ **已收到任务，正在处理中** · 发送 `/stop` 可随时取消';
-export const APPEND_ONLY_KEEPALIVE_MS = 30_000;
+export const APPEND_ONLY_KEEPALIVE_SCHEDULE_MS = [60_000, 120_000, 300_000] as const;
+export const APPEND_ONLY_MAX_KEEPALIVES_PER_PHASE = 3;
+export const APPEND_ONLY_KEEPALIVE_MS = APPEND_ONLY_KEEPALIVE_SCHEDULE_MS[0];
 
 export interface AppendOnlyProgressInput {
   style: 'friendly' | 'technical';
@@ -131,6 +202,7 @@ export class AppendOnlyProgressLog {
   private writingNoted = false;
   private reassured = false;
   private capNoted = false;
+  private quietKeepAliveCount = 0;
 
   constructor(startedAt: number) {
     this.lastAppendAt = startedAt;
@@ -152,6 +224,7 @@ export class AppendOnlyProgressLog {
     this.writingNoted = false;
     this.reassured = false;
     this.capNoted = false;
+    this.quietKeepAliveCount = 0;
     return this.text;
   }
 
@@ -168,6 +241,7 @@ export class AppendOnlyProgressLog {
   advance(opts: AppendOnlyProgressInput): { changed: boolean; text: string } {
     const before = this.text;
     const duration = formatElapsedDuration(opts.elapsedSec);
+    const beforeReal = this.text;
 
     if (!this.planShown && opts.steps && opts.steps.length > 0) {
       this.planShown = true;
@@ -226,17 +300,26 @@ export class AppendOnlyProgressLog {
       this.appendEntry(`✍️ 正在整理最终回复... · ${duration}`);
     }
 
+    if (this.text !== beforeReal) this.quietKeepAliveCount = 0;
+
     if (!this.reassured && opts.elapsedSec >= 90) {
       this.reassured = true;
       this.appendEntry('> 💡 任务较复杂，正在后台持续处理中，完成后会自动发消息通知你，可以先忙别的。');
     }
 
-    if (this.text === before && opts.nowMs - this.lastAppendAt >= APPEND_ONLY_KEEPALIVE_MS) {
-      this.appendEntry(
-        focusHeadline
-          ? `⏱️ 仍在推进「${focusHeadline}」· 已用时 ${duration}`
-          : `⏱️ 正在分析需求并推进处理 · 已用时 ${duration}`,
-      );
+    if (this.text === before && this.quietKeepAliveCount < APPEND_ONLY_MAX_KEEPALIVES_PER_PHASE) {
+      const waitMs = APPEND_ONLY_KEEPALIVE_SCHEDULE_MS[this.quietKeepAliveCount]
+        ?? APPEND_ONLY_KEEPALIVE_SCHEDULE_MS[APPEND_ONLY_KEEPALIVE_SCHEDULE_MS.length - 1];
+      if (opts.nowMs - this.lastAppendAt >= waitMs) {
+        if (this.quietKeepAliveCount === 0) {
+          this.appendEntry(focusHeadline
+            ? `⏱️ 仍在推进「${focusHeadline}」· 已用时 ${duration}`
+            : `⏱️ 正在分析需求并推进处理 · 已用时 ${duration}`);
+        } else {
+          this.appendEntry(`⏱️ 后台仍在持续处理，完成后会自动更新结果 · 已用时 ${duration}`);
+        }
+        this.quietKeepAliveCount += 1;
+      }
     }
 
     const changed = this.text !== before;

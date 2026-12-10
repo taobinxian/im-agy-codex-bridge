@@ -22,7 +22,7 @@ const codexEnv = { WECOM_CODEX_BOT_ID: codexConfig.botId, WECOM_CODEX_BOT_SECRET
 
 function tempDir(t: TestContext): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-wecom-test-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }));
   return dir;
 }
 
@@ -387,6 +387,43 @@ test('WeCom preserves raw tool details when PROGRESS_STYLE=technical', async (t)
   assert.equal(ws.calls.progress[0]?.[2],
     `> 正在处理任务...\n\n**执行步骤**\n- 🔧 \`${toolEvent}\`\n\n⏱️ 已用时 1分33秒 · 发送 \`/stop\` 可取消`);
   assert.equal(ws.calls.reply.at(-1)?.[2], '检查完成\n\n✅ 完成 · 用时 1分33秒');
+  await stateStore.save();
+});
+
+test('WeCom pauses refresh at the patch cap and finalizes the same stream on /stop', async (t) => {
+  const { dir, envFile } = configEnv(t, { ...agyEnv, PROGRESS_STYLE: 'friendly' });
+  const config = loadConfig({ envFile, requireChannel: 'wecom' });
+  const ws = mockWeCom();
+  const transport = new WeComBotClient(agyConfig, ws);
+  t.after(() => transport.stop());
+  const stateStore = new StateStore(config.stateFile, dir);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const orchestrator = new Orchestrator({
+    config, stateStore, agyBot: transport, codexBot: transport, singleBotMode: true,
+    finalNewMessageAfterSec: 0, progressPatchIntervalMs: 1, maxProgressPatches: 1, maxProgressCards: 1,
+    agyRunner: { async run(input) {
+      now += 2000;
+      input.onProgress?.({ focus: '处理订单' });
+      now += 1000;
+      input.onProgress?.({ focus: '核对订单' });
+      return new Promise((_, reject) => {
+        input.signal?.addEventListener('abort', () => reject(new Error('任务已被用户通过 /stop 中断。')), { once: true });
+      });
+    } },
+  });
+  await transport.start((msg) => orchestrator.handleIncomingMessage(msg));
+  ws.emit(frame());
+  await eventually(() => ws.calls.progress.length === 2);
+  assert.match(String(ws.calls.progress.at(-1)?.[2]),
+    /⏳ 已进入后台持续处理（当前已用时 3秒）· 暂停本卡实时刷新，请稍候 · 发送 `\/stop` 可取消$/);
+  const streamId = ws.calls.reply[0]?.[1];
+  ws.emit(frame({ msgid: 'stop', text: { content: '@Antigravity /stop' } }));
+  await eventually(() => ws.calls.reply.some((call) => call[1] === streamId && call[3] === true));
+  const final = ws.calls.reply.find((call) => call[1] === streamId && call[3] === true);
+  assert.match(String(final?.[2]), /任务已按你的指令取消[\s\S]+取消前停在：核对订单/);
+  assert.equal(ws.calls.send.length, 0);
+  await stateStore.save();
 });
 
 async function orchestrate(t: TestContext, vars: Record<string, string>) {
@@ -468,6 +505,7 @@ for (const enableRelay of [false, true]) {
     assert.match(response, /@Planner <任务>[\s\S]*@Engineer <任务>/);
     assert.equal(response.includes('接力'), enableRelay);
     assert.equal(help.text, '/help');
+    await stateStore.save();
   });
 }
 
@@ -492,5 +530,6 @@ for (const defaultBotId of ['agy', 'codex'] as const) {
     ws.emit(frame({ msgid: 'help', text: { content: `@${name} /help` } }));
     await eventually(() => ws.calls.reply.length === 11);
     assert.match(String(ws.calls.reply.at(-1)?.[2]), new RegExp(`默认.*${name}.*\\/agy.*\\/codex`, 's'));
+    await stateStore.save();
   });
 }

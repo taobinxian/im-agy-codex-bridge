@@ -314,7 +314,7 @@ export function buildAgyPrompt(input: AgyRunInput, config: AppConfig): string {
 
 function buildAgyTimeoutError(timeoutKind: 'idle' | 'wall' | undefined, config: AppConfig): string {
   if (timeoutKind === 'idle') {
-    return `Antigravity 执行超时（连续 ${config.idleTimeoutSec}s 无任何输出/进度事件，判定卡死已中断）。`;
+    return `Antigravity 执行超时（连续 ${config.idleTimeoutSec}s 无任何输出/进度事件，判定卡死并自动终止）。`;
   }
   return `Antigravity 执行超时（总耗时超过 ${config.taskTimeoutSec}s 上限）。`;
 }
@@ -427,6 +427,7 @@ export class AgyRunner {
       timeoutMs: wallTimeoutMs,
       idleTimeoutMs: this.config.idleTimeoutSec * 1000,
       signal,
+      onIdleExtended: () => onProgress?.({ statusLine: '后台子任务仍在运行中，继续等待完成...' }),
       onStdoutLine: (rawLine) => acc.handleLine(rawLine, onProgress),
     });
 
