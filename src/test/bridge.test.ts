@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { loadConfig, type AppConfig, type BotId } from '../config.js';
 import type { ChannelKind } from '../channels/types.js';
 import { mergeEnvContent, parseEnvFile } from '../scripts/setup.js';
@@ -305,6 +305,22 @@ test('loadConfig uses generic defaults and parses BLOCKED_PATH_PATTERNS', () => 
     else process.env.BLOCKED_PATH_PATTERNS = prevBlocked;
     if (prevCodexModel === undefined) delete process.env.CODEX_MODEL;
     else process.env.CODEX_MODEL = prevCodexModel;
+  }
+});
+
+test('loadConfig defaults Feishu long-task cards to five minutes and accepts overrides', () => {
+  const previous = process.env.FEISHU_LONG_TASK_CARD_INTERVAL_SEC;
+  const options = { requireBothApps: false, envFile: '/nonexistent/.env' };
+  try {
+    delete process.env.FEISHU_LONG_TASK_CARD_INTERVAL_SEC;
+    assert.equal(loadConfig(options).feishuLongTaskCardIntervalSec, 300);
+    process.env.FEISHU_LONG_TASK_CARD_INTERVAL_SEC = '180';
+    assert.equal(loadConfig(options).feishuLongTaskCardIntervalSec, 180);
+    process.env.FEISHU_LONG_TASK_CARD_INTERVAL_SEC = '0';
+    assert.equal(loadConfig(options).feishuLongTaskCardIntervalSec, 0);
+  } finally {
+    if (previous === undefined) delete process.env.FEISHU_LONG_TASK_CARD_INTERVAL_SEC;
+    else process.env.FEISHU_LONG_TASK_CARD_INTERVAL_SEC = previous;
   }
 });
 
@@ -1038,9 +1054,9 @@ test('loadConfig validates Feishu-only, Telegram-only, dual-channel, and rejects
 
 test('Orchestrator caps intermediate patches and falls back to sendMarkdownCard when final patch fails', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-patch-fallback-'));
+  const config = createTestConfig(tmpDir, 2);
+  const stateStore = new StateStore(config.stateFile, tmpDir);
   try {
-    const config = createTestConfig(tmpDir, 2);
-    const stateStore = new StateStore(config.stateFile, tmpDir);
     const agyBot = new MockBotMessenger('agy', 'ou_agy_bot', 'Antigravity');
     const codexBot = new MockBotMessenger('codex', 'ou_codex_bot', 'Codex');
 
@@ -1106,7 +1122,8 @@ test('Orchestrator caps intermediate patches and falls back to sendMarkdownCard 
     assert.equal(agyBot.sent[1].replyTo, 'om_patch_fb_1');
     assert.match(agyBot.sent[1].footer ?? '', /^✅ 完成 · 用时 \d+秒$/);
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await stateStore.save();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
 
@@ -1449,9 +1466,9 @@ test('withFeishuRetry retries transient errors and rejects permanent errors imme
 
 test('Orchestrator rotates to a fresh progress card when maxProgressPatches is reached', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-rotate-'));
+  const config = createTestConfig(tmpDir, 2);
+  const stateStore = new StateStore(config.stateFile, tmpDir);
   try {
-    const config = createTestConfig(tmpDir, 2);
-    const stateStore = new StateStore(config.stateFile, tmpDir);
     const agyBot = new MockBotMessenger('agy', 'ou_agy_bot', 'Antigravity');
     const codexBot = new MockBotMessenger('codex', 'ou_codex_bot', 'Codex');
 
@@ -1517,8 +1534,192 @@ test('Orchestrator rotates to a fresh progress card when maxProgressPatches is r
       ),
     );
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await stateStore.save();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
+});
+
+async function startFeishuProgressTurn(
+  t: TestContext,
+  options: { maxProgressPatches?: number; maxProgressCards?: number; maxLongTaskCards?: number; longTaskCardIntervalMs?: number },
+) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-periodic-progress-'));
+  const config = createTestConfig(tmpDir);
+  const stateStore = new StateStore(config.stateFile, tmpDir);
+  const agyBot = new MockBotMessenger('agy', 'ou_agy_bot', 'Antigravity');
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  let heartbeat!: () => void;
+  const setInterval = globalThis.setInterval;
+  t.mock.method(globalThis, 'setInterval', (callback: () => void) => {
+    heartbeat = callback;
+    return setInterval(callback, 60_000);
+  });
+
+  let start!: (onProgress: (update: RunnerProgress) => void) => void;
+  let release!: () => void;
+  let finish!: () => void;
+  const started = new Promise<(update: RunnerProgress) => void>((resolve) => { start = resolve; });
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const finished = new Promise<void>((resolve) => { finish = resolve; });
+  t.mock.method(agyBot, 'removeReaction', async () => { finish(); });
+  t.after(async () => {
+    release();
+    await finished;
+    await stateStore.save();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+  });
+
+  const orchestrator = new Orchestrator({
+    config, stateStore, agyBot, codexBot: new MockBotMessenger('codex', 'ou_codex_bot', 'Codex'),
+    ...options,
+    progressPatchIntervalMs: 1000,
+    finalNewMessageAfterSec: 0,
+    agyRunner: {
+      async run(input) {
+        start(input.onProgress!);
+        await released;
+        return { replyText: '长任务完成' };
+      },
+    },
+  });
+  await orchestrator.handleIncomingMessage({
+    botId: 'agy', messageId: 'user_periodic', chatId: 'periodic-chat', chatType: 'p2p',
+    senderType: 'user', senderOpenId: 'human', messageType: 'text', text: '长任务测试',
+    mentionedSelf: true, mentions: [],
+  });
+  const onProgress = await started;
+  const flushPatches = () => new Promise<void>((resolve) => setImmediate(resolve));
+  return {
+    agyBot,
+    async report(partialText: string) {
+      now += 1000;
+      onProgress({ partialText });
+      await flushPatches();
+    },
+    async heartbeatAfter(ms: number) {
+      now += ms;
+      heartbeat();
+      await flushPatches();
+    },
+  };
+}
+
+test('Orchestrator gives capped Feishu tasks fresh progress cards on the heartbeat until the periodic limit', async (t) => {
+  const { agyBot, report, heartbeatAfter } = await startFeishuProgressTurn(t, {
+    maxProgressPatches: 1, maxProgressCards: 2, maxLongTaskCards: 1,
+  });
+  await report('第一张卡进度');
+  await report('第二张卡创建');
+  await report('第二张卡更新');
+  await report('常规预算耗尽');
+  const cappedId = agyBot.sent[1].id;
+  assert.equal(agyBot.sent.length, 2);
+  assert.equal(agyBot.patches.at(-1)?.messageId, cappedId);
+  assert.match(agyBot.patches.at(-1)?.opts?.footer ?? '', /每 5分钟 自动续发新进度卡/);
+
+  const patchCount = agyBot.patches.length;
+  await report('等待续卡期间的最新进度');
+  await heartbeatAfter(296_000);
+  assert.equal(agyBot.patches.length, patchCount);
+  assert.equal(agyBot.sent.length, 2);
+
+  await heartbeatAfter(1000);
+  assert.equal(agyBot.sent.length, 3);
+  const periodicCard = agyBot.sent[2];
+  assert.notEqual(periodicCard.id, cappedId);
+  assert.match(periodicCard.text, /等待续卡期间的最新进度/);
+  assert.equal(agyBot.patches.at(-1)?.messageId, cappedId);
+  assert.equal(agyBot.patches.at(-1)?.opts?.template, 'grey');
+  assert.match(agyBot.patches.at(-1)?.opts?.footer ?? '', /前 .+ 进度已归档，最新实时进度见下方续卡/);
+
+  await report('续卡恢复实时刷新');
+  assert.equal(agyBot.patches.at(-1)?.messageId, periodicCard.id);
+  assert.match(agyBot.patches.at(-1)?.markdown ?? '', /续卡恢复实时刷新/);
+  assert.match(agyBot.patches.at(-1)?.opts?.footer ?? '', /^⏱️ 已用时/);
+  await report('续卡预算耗尽');
+  assert.match(agyBot.patches.at(-1)?.opts?.footer ?? '', /暂停本卡实时刷新，完成后将发新消息通知/);
+  const finalPatchCount = agyBot.patches.length;
+  await heartbeatAfter(600_000);
+  await report('达到上限后的进度');
+  assert.equal(agyBot.sent.length, 3);
+  assert.equal(agyBot.patches.length, finalPatchCount);
+});
+
+test('Orchestrator keeps Feishu live progress after one or two failed patches and clears the streak on success', async (t) => {
+  const { agyBot, report } = await startFeishuProgressTurn(t, {});
+  for (const failures of [1, 2]) {
+    agyBot.patchShouldFail = true;
+    for (let i = 1; i <= failures; i += 1) {
+      await report(`第 ${i} 次更新失败`);
+    }
+    agyBot.patchShouldFail = false;
+    const recovery = `${failures} 次失败后更新恢复`;
+    await report(recovery);
+    assert.ok(agyBot.patches.at(-1)?.markdown.includes(recovery));
+    assert.equal(agyBot.patches.at(-1)?.messageId, agyBot.sent[0].id);
+  }
+  assert.equal(agyBot.patches.length, 5);
+  assert.equal(agyBot.sent.length, 1);
+});
+
+test('Orchestrator rotates the Feishu card after three consecutive failed patches', async (t) => {
+  const { agyBot, report, heartbeatAfter } = await startFeishuProgressTurn(t, { longTaskCardIntervalMs: 10_000 });
+  const update = agyBot.updateMarkdownCard.bind(agyBot);
+  t.mock.method(agyBot, 'updateMarkdownCard', async (id: string, body: string, opts?: MarkdownCardOptions) => {
+    const ok = await update(id, body, opts);
+    if (body.includes('更新失败二')) throw new Error('temporary patch error');
+    return ok;
+  });
+  agyBot.patchShouldFail = true;
+  await report('更新失败一');
+  await report('更新失败二');
+  await report('更新失败三');
+  assert.equal(agyBot.patches.length, 3);
+
+  await report('等待恢复的最新进度');
+  await heartbeatAfter(5000);
+  assert.equal(agyBot.patches.length, 3);
+  assert.equal(agyBot.sent.length, 1);
+
+  await heartbeatAfter(1000);
+  assert.equal(agyBot.sent.length, 2);
+  assert.match(agyBot.sent[1].text, /等待恢复的最新进度/);
+  agyBot.patchShouldFail = false;
+  await report('新卡开始实时刷新');
+  assert.equal(agyBot.patches.at(-1)?.messageId, agyBot.sent[1].id);
+  assert.match(agyBot.patches.at(-1)?.markdown ?? '', /新卡开始实时刷新/);
+});
+
+test('Orchestrator backs off between failed Feishu card sends and retries with the latest progress', async (t) => {
+  const { agyBot, report, heartbeatAfter } = await startFeishuProgressTurn(t, {
+    maxProgressPatches: 1, maxProgressCards: 2, longTaskCardIntervalMs: 10_000, maxLongTaskCards: 1,
+  });
+  const send = agyBot.sendMarkdownCard.bind(agyBot);
+  let attempts = 0;
+  t.mock.method(agyBot, 'sendMarkdownCard', async (chatId: string, body: string, opts?: SendMarkdownCardOptions) => {
+    attempts += 1;
+    if (attempts === 1) return [];
+    if (attempts === 2) throw new Error('temporary send error');
+    return send(chatId, body, opts);
+  });
+
+  await report('常规进度');
+  await report('首次续卡未成功');
+  assert.equal(attempts, 1);
+  await heartbeatAfter(9000);
+  assert.equal(attempts, 1);
+  await report('第二次续卡未成功');
+  assert.equal(attempts, 2);
+  assert.equal(agyBot.sent.length, 1);
+
+  await report('续卡应展示的最新进度');
+  await heartbeatAfter(8000);
+  assert.equal(attempts, 2);
+  await heartbeatAfter(1000);
+  assert.equal(attempts, 3);
+  assert.equal(agyBot.sent.length, 2);
+  assert.match(agyBot.sent[1].text, /续卡应展示的最新进度/);
 });
 
 test('Orchestrator shows friendly progress and queue notices by default', async (t) => {

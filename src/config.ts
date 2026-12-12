@@ -135,6 +135,7 @@ export interface AppConfig {
   codexPermissions: CodexPermissionMode;
   sessionScope: SessionScope;
   progressStyle?: ProgressStyle;
+  feishuLongTaskCardIntervalSec?: number;
   taskTimeoutSec: number;
   idleTimeoutSec: number;
   maxBotHops: number;
@@ -534,6 +535,7 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     codexPermissions,
     sessionScope,
     progressStyle: process.env.PROGRESS_STYLE?.trim().toLowerCase() === 'technical' ? 'technical' : 'friendly',
+    feishuLongTaskCardIntervalSec: parseNonNegativeInt(process.env.FEISHU_LONG_TASK_CARD_INTERVAL_SEC, 300),
     taskTimeoutSec: parseNonNegativeInt(process.env.TASK_TIMEOUT_SEC, 0),
     idleTimeoutSec: parsePositiveInt(process.env.IDLE_TIMEOUT_SEC, 900),
     maxBotHops: parsePositiveInt(process.env.MAX_BOT_HOPS, 6),

@@ -55,6 +55,8 @@ export interface OrchestratorDeps {
   progressPatchIntervalMs?: number;
   maxProgressPatches?: number;
   maxProgressCards?: number;
+  longTaskCardIntervalMs?: number;
+  maxLongTaskCards?: number;
   finalNewMessageAfterSec?: number;
   singleBotMode?: boolean;
   defaultBotId?: BotId;
@@ -111,6 +113,8 @@ export class Orchestrator {
   private readonly progressStyle: ProgressStyle;
   private readonly maxProgressPatches: number;
   private readonly maxProgressCards: number;
+  private readonly longTaskCardIntervalMs: number;
+  private readonly maxLongTaskCards: number;
   private readonly finalNewMessageAfterSec: number;
 
   private readonly seenMessageIds = new Map<string, number>();
@@ -142,6 +146,10 @@ export class Orchestrator {
       deps.maxProgressPatches ?? (this.channel === 'telegram' ? 30 : 15);
     this.maxProgressCards =
       deps.maxProgressCards ?? (this.channel === 'telegram' ? 3 : 5);
+    this.longTaskCardIntervalMs = deps.longTaskCardIntervalMs !== undefined
+      ? Math.max(0, deps.longTaskCardIntervalMs)
+      : (this.channel === 'feishu' && this.maxProgressCards > 1 ? (this.config.feishuLongTaskCardIntervalSec ?? 300) * 1000 : 0);
+    this.maxLongTaskCards = deps.maxLongTaskCards ?? 24;
     this.finalNewMessageAfterSec =
       deps.finalNewMessageAfterSec ?? (this.channel === 'telegram' ? 0 : 15);
   }
@@ -655,6 +663,10 @@ export class Orchestrator {
     let patchPending = false;
     let progressPatchCount = 0;
     let progressCardCount = 0;
+    let lastCardCreatedAt = startedAt;
+    let longTaskCardCount = 0;
+    let inPeriodicWait = false;
+    let consecutivePatchFailures = 0;
     let patchDisabled = !supportsCardEdit;
     let rotating = false;
     let capNoticeSent = false;
@@ -692,6 +704,49 @@ export class Orchestrator {
         parts.push(`⏳ 正在思考与分析任务...`);
       }
       return parts.join('\n\n');
+    };
+
+    const rotateProgressCard = (body: string, duration: string, footer: string, isPeriodic: boolean) => {
+      const oldId = progressMsgId;
+      if (!oldId) return;
+      rotating = true;
+      const onRotationFailure = () => {
+        if (this.longTaskCardIntervalMs > 0 && longTaskCardCount < this.maxLongTaskCards) {
+          inPeriodicWait = true;
+          lastCardCreatedAt = Date.now();
+        } else {
+          patchDisabled = true;
+        }
+      };
+      inFlightPatch = inFlightPatch
+        .then(async () => {
+          if (finished) return;
+          await bot.updateMarkdownCard(oldId, body, {
+            footer: `📌 前 ${duration} 进度已归档，最新实时进度见下方续卡`,
+            template: 'grey',
+          }).catch(() => false);
+          if (finished) return;
+          const nextIds = await bot.sendMarkdownCard(params.chatId, body, { footer, template: 'wathet' });
+          this.markSentMessageIds(nextIds);
+          if (!nextIds[0]) {
+            onRotationFailure();
+            return;
+          }
+          progressMsgId = nextIds[0];
+          activeTurn.progressMsgId = nextIds[0];
+          if (isPeriodic) longTaskCardCount += 1;
+          else progressCardCount += 1;
+          progressPatchCount = 0;
+          inPeriodicWait = false;
+          capNoticeSent = false;
+          consecutivePatchFailures = 0;
+          lastCardCreatedAt = Date.now();
+          lastPatchAt = lastCardCreatedAt;
+        })
+        .catch(onRotationFailure)
+        .finally(() => {
+          rotating = false;
+        });
     };
 
     const flushProgressPatch = () => {
@@ -792,54 +847,41 @@ export class Orchestrator {
       const footer = `⏱️ 已用时 ${duration} · 发送 \`/stop\` 可取消`;
       lastPatchAt = Date.now();
       patchPending = false;
+      const canPeriodicRotate = this.longTaskCardIntervalMs > 0 && longTaskCardCount < this.maxLongTaskCards;
+
+      if (inPeriodicWait) {
+        if (Date.now() - lastCardCreatedAt < this.longTaskCardIntervalMs) return;
+        rotateProgressCard(body, duration, footer, true);
+        return;
+      }
 
       if (progressPatchCount >= this.maxProgressPatches) {
         if (progressCardCount < this.maxProgressCards) {
-          rotating = true;
-          const oldId = progressMsgId;
-          inFlightPatch = inFlightPatch
-            .then(async () => {
-              if (finished) return;
-              await bot
-                .updateMarkdownCard(oldId, body, {
-                  footer: `📌 前 ${duration} 进度已归档，最新实时进度见下方续卡`,
-                  template: 'grey',
-                })
-                .catch(() => false);
-              if (finished) return;
-              const nextIds = await bot.sendMarkdownCard(params.chatId, body, {
-                footer,
-                template: 'wathet',
-              });
-              this.markSentMessageIds(nextIds);
-              if (nextIds[0]) {
-                progressMsgId = nextIds[0];
-                activeTurn.progressMsgId = nextIds[0];
-                progressCardCount += 1;
-                progressPatchCount = 0;
-                lastPatchAt = Date.now();
-              } else {
-                patchDisabled = true;
-              }
-            })
-            .catch(() => {
-              patchDisabled = true;
-            })
-            .finally(() => {
-              rotating = false;
-            });
+          rotateProgressCard(body, duration, footer, false);
+          return;
+        }
+        if (canPeriodicRotate && Date.now() - lastCardCreatedAt >= this.longTaskCardIntervalMs) {
+          rotateProgressCard(body, duration, footer, true);
           return;
         }
 
+        inPeriodicWait = canPeriodicRotate;
         if (!capNoticeSent) {
           capNoticeSent = true;
-          patchDisabled = true;
           const targetId = progressMsgId;
+          let capFooter: string;
+          if (canPeriodicRotate) {
+            const intervalLabel = formatElapsedDuration(Math.max(1, Math.round(this.longTaskCardIntervalMs / 1000)));
+            capFooter = `⏳ 已进入后台持续处理（当前已用时 ${duration}）· 暂停高频刷新，每 ${intervalLabel} 自动续发新进度卡 · 发送 \`/stop\` 可取消`;
+          } else {
+            patchDisabled = true;
+            capFooter = `⏳ 已进入后台持续处理（当前已用时 ${duration}）· 暂停本卡实时刷新，${this.channel === 'wecom' ? '请稍候' : '完成后将发新消息通知'} · 发送 \`/stop\` 可取消`;
+          }
           inFlightPatch = inFlightPatch
             .then(async () => {
               if (finished) return;
               await bot.updateMarkdownCard(targetId, body, {
-                footer: `⏳ 已进入后台持续处理（当前已用时 ${duration}）· 暂停本卡实时刷新，${this.channel === 'wecom' ? '请稍候' : '完成后将发新消息通知'} · 发送 \`/stop\` 可取消`,
+                footer: capFooter,
                 template: 'wathet',
               });
             })
@@ -850,22 +892,29 @@ export class Orchestrator {
 
       progressPatchCount += 1;
       const targetId = progressMsgId;
+      const onPatchFailure = () => {
+        consecutivePatchFailures += 1;
+        if (consecutivePatchFailures < 3) return;
+        if (canPeriodicRotate) inPeriodicWait = true;
+        else patchDisabled = true;
+      };
       inFlightPatch = inFlightPatch
         .then(async () => {
           if (finished) return;
           const ok = await bot.updateMarkdownCard(targetId, body, { footer, template: 'wathet' });
-          if (!ok) {
-            patchDisabled = true;
-          }
+          if (ok) consecutivePatchFailures = 0;
+          else onPatchFailure();
         })
-        .catch(() => {
-          patchDisabled = true;
-        });
+        .catch(onPatchFailure);
     };
 
     const scheduleProgressPatch = (immediate = false) => {
       if (finished || !progressMsgId || patchDisabled) return;
       const now = Date.now();
+      if (inPeriodicWait) {
+        if (now - lastCardCreatedAt >= this.longTaskCardIntervalMs) flushProgressPatch();
+        return;
+      }
       if (immediate || now - lastPatchAt >= this.progressPatchIntervalMs) {
         flushProgressPatch();
       } else {
@@ -875,6 +924,10 @@ export class Orchestrator {
 
     const heartbeat = supportsCardEdit && setInterval(() => {
       if (finished) return;
+      if (inPeriodicWait) {
+        if (Date.now() - lastCardCreatedAt >= this.longTaskCardIntervalMs) flushProgressPatch();
+        return;
+      }
       if (patchPending || Date.now() - lastPatchAt >= DEFAULT_HEARTBEAT_INTERVAL_MS) {
         flushProgressPatch();
       }
