@@ -86,6 +86,12 @@ export class StateStore {
     await this.save();
   }
 
+  async setCodexSessionEpoch(sessionKey: string, epoch: number): Promise<void> {
+    const session = this.getSession(sessionKey);
+    session.codexSessionEpoch = epoch;
+    await this.save();
+  }
+
   async resetSession(sessionKey: string): Promise<SessionState> {
     const session = this.getSession(sessionKey);
     session.agyConversationId = undefined;

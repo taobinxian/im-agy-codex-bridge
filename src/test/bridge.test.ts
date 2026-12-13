@@ -37,7 +37,8 @@ import {
   renderFriendlyProgressBody,
 } from '../progress.js';
 import { AgyStreamAccumulator, buildAgyPrompt } from '../runners/agy-runner.js';
-import { parsePsCpuTimeSeconds, runChildProcess, type RunnerProgress } from '../runners/process-utils.js';
+import { buildCodexSessionName, CodexRunner, isRecoverableCodexSessionError, type CodexRunInput } from '../runners/codex-runner.js';
+import { parsePsCpuTimeSeconds, runChildProcess, type RunnerProgress, type SpawnResult } from '../runners/process-utils.js';
 import { StateStore } from '../state.js';
 import { normalizeTelegramUpdate } from '../telegram/bot-client.js';
 import { markdownToTelegramHtml } from '../telegram/format.js';
@@ -399,6 +400,113 @@ test('buildAgyPrompt asks for concrete progress in plain Chinese on every channe
   }
 });
 
+test('isRecoverableCodexSessionError distinguishes stale sessions from unrelated failures', () => {
+  for (const detail of [
+    'Internal error',
+    "Cannot change this thread's model provider from 'custom' to 'openai' on resume",
+    'Model provider mismatch on resume',
+    'QUEUE_RUNTIME_PROMPT_FAILED',
+    'ACP agent exited before initialize completed',
+    'failed to load configuration',
+    'Failed to resume thread',
+    'session abc not found',
+    'unknown session',
+    'thread not found',
+  ]) assert.equal(isRecoverableCodexSessionError(detail), true, detail);
+  for (const detail of ['permission denied', 'rate limit exceeded', '任务已被用户通过 /stop 中断']) {
+    assert.equal(isRecoverableCodexSessionError(detail), false, detail);
+  }
+});
+
+const codexInput: CodexRunInput = {
+  sessionKey: 'codex-chat', cwd: os.tmpdir(), epoch: 1, prompt: '测试', senderName: '用户',
+  senderRole: 'user', recentMessages: [],
+};
+const processOk: SpawnResult = { exitCode: 0, stdout: '', stderr: '', aborted: false, timedOut: false };
+
+function codexChunk(text: string): string {
+  return JSON.stringify({ params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+}
+
+test('CodexRunner retries a provider mismatch once with a fresh configured session', async (t) => {
+  const config = createTestConfig(codexInput.cwd);
+  const oldName = buildCodexSessionName(codexInput.sessionKey, codexInput.cwd, 1);
+  const freshName = buildCodexSessionName(codexInput.sessionKey, codexInput.cwd, 2);
+  const data = "Cannot change this thread's model provider from 'custom' to 'openai' on resume.";
+  const warn = t.mock.method(console, 'warn', () => {});
+  const calls: string[][] = [];
+  const progress: RunnerProgress[] = [];
+  const runner = new CodexRunner(config, {
+    async runProcess(_command, args, options) {
+      const command = args.slice(args.indexOf('codex') + 1);
+      if (command[0] === '-s') {
+        calls.push(command.slice(0, 2));
+        options.onStdoutLine?.(command[1] === oldName
+          ? JSON.stringify({ error: { message: 'Internal error', data } })
+          : codexChunk('恢复成功'));
+      } else {
+        calls.push(command);
+      }
+      return processOk;
+    },
+  });
+
+  const result = await runner.run({ ...codexInput, onProgress: (update) => progress.push(update) });
+  assert.deepEqual(result, { replyText: '恢复成功', sessionName: freshName, epoch: 2 });
+  assert.ok(progress.some((p) => p.statusLine === '旧 Codex 会话不兼容或已失效，正在开启新会话重试...'));
+  assert.ok(String(warn.mock.calls[0].arguments[0]).includes(`Internal error: ${data}`));
+  const attempt = (name: string) => [
+    ['sessions', 'ensure', '-s', name],
+    ['set', '-s', name, 'model', config.codexModel],
+    ['set', '-s', name, 'reasoning_effort', config.codexReasoningEffort],
+    ['-s', name],
+  ];
+  assert.deepEqual(calls, [...attempt(oldName), ['sessions', 'close', oldName], ...attempt(freshName)]);
+});
+
+test('CodexRunner stops after one retry even if session ensure and the fresh prompt both fail', async () => {
+  let ensures = 0;
+  const runner = new CodexRunner(createTestConfig(codexInput.cwd), {
+    async runProcess(_command, args, options) {
+      if (args.includes('ensure') && ++ensures === 1) {
+        return { ...processOk, exitCode: 1, stderr: 'unknown session' };
+      }
+      const data = { message: 'failed to load configuration', details: 'thread not found' };
+      options.onStdoutLine?.(JSON.stringify({ error: { message: 'Internal error', data } }));
+      return processOk;
+    },
+  });
+  await assert.rejects(runner.run(codexInput), /Codex 执行失败: Internal error: failed to load configuration: thread not found/);
+  assert.equal(ensures, 2);
+});
+
+test('CodexRunner avoids replay after partial output, cancellation, timeout or unrelated failure', async (t) => {
+  for (const [name, message, result, expected] of [
+    ['permission', 'permission denied', {}, /Codex 执行失败: permission denied/],
+    ['partial', 'Internal error', {}, /Codex 执行失败: Internal error/],
+    ['abort', 'Internal error', { aborted: true }, /用户通过 \/stop 中断/],
+    ['timeout', 'Internal error', { timedOut: true, timeoutKind: 'idle' }, /Codex 执行超时（连续/],
+  ] as const) {
+    await t.test(name, async () => {
+      let prompts = 0;
+      let closes = 0;
+      const runner = new CodexRunner(createTestConfig(codexInput.cwd), {
+        async runProcess(_command, args, options) {
+          if (args.includes('close')) closes++;
+          if (!options.onStdoutLine) return processOk;
+          prompts++;
+          if (name === 'partial') options.onStdoutLine(codexChunk('已开始执行'));
+          options.onStdoutLine(JSON.stringify({ error: { message } }));
+          return { ...processOk, exitCode: 1, ...result };
+        },
+      });
+      await assert.rejects(runner.run(codexInput), expected);
+      assert.equal(prompts, 1);
+      assert.equal(closes, 0);
+    });
+  }
+});
+
 class MockBotMessenger implements BotMessenger {
   readonly sent: Array<{ chatId: string; text: string; replyTo?: string; id: string; footer?: string }> = [];
   readonly patches: Array<{ messageId: string; markdown: string; opts?: MarkdownCardOptions }> = [];
@@ -471,6 +579,36 @@ async function flushMicrotasks(rounds = 40): Promise<void> {
     await new Promise((r) => setTimeout(r, 5));
   }
 }
+
+test('Orchestrator persists the recovered Codex epoch across restarts', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-codex-epoch-'));
+  const config = createTestConfig(tmpDir);
+  const stateStore = new StateStore(config.stateFile, tmpDir);
+  t.after(async () => {
+    await stateStore.save();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+  });
+  const codexBot = new MockBotMessenger('codex', 'ou_codex_bot', 'Codex');
+  const finished = new Promise<void>((resolve) => {
+    t.mock.method(codexBot, 'removeReaction', async () => resolve());
+  });
+  const orchestrator = new Orchestrator({
+    config, stateStore, codexBot, agyBot: new MockBotMessenger('agy', 'ou_agy_bot', 'Antigravity'),
+    codexRunner: {
+      async run() { return { replyText: '恢复成功', sessionName: 'fresh', epoch: 2 }; },
+      async closeSession() {},
+    },
+  });
+  const key = 'codex-chat';
+  await orchestrator.handleIncomingMessage({
+    botId: 'codex', messageId: 'user_codex', chatId: key, chatType: 'p2p',
+    senderType: 'user', senderOpenId: 'human', messageType: 'text', text: '测试',
+    mentionedSelf: true, mentions: [],
+  });
+  await finished;
+  assert.equal(stateStore.getSession(key).codexSessionEpoch, 2);
+  assert.equal(new StateStore(config.stateFile, tmpDir).getSession(key).codexSessionEpoch, 2);
+});
 
 test('Orchestrator streams progress patches, uploads [SEND_FILE], relays @Codex -> @Antigravity, and enforces MAX_BOT_HOPS', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-bridge-test-'));

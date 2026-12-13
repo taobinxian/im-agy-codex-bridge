@@ -25,6 +25,7 @@ export interface CodexRunInput {
 export interface CodexRunResult {
   replyText: string;
   sessionName: string;
+  epoch?: number;
 }
 
 interface AcpxJsonRpcLine {
@@ -45,7 +46,30 @@ interface AcpxJsonRpcLine {
   error?: {
     message?: string;
     code?: number;
+    data?: unknown;
   };
+}
+
+function formatAcpxRpcError(error: NonNullable<AcpxJsonRpcLine['error']>): string {
+  const { data } = error;
+  const parts = [error.message];
+  if (typeof data === 'string') {
+    parts.push(data);
+  } else if (data && typeof data === 'object') {
+    const { message, details } = data as { message?: string; details?: string };
+    if (typeof message === 'string') parts.push(message);
+    if (typeof details === 'string') parts.push(details);
+  }
+  return parts.filter(Boolean).join(': ') || '未知错误';
+}
+
+export function isRecoverableCodexSessionError(detail: string): boolean {
+  return /internal error/i.test(detail)
+    || /cannot change this thread's model provider/i.test(detail)
+    || /model provider.*on resume/i.test(detail)
+    || /failed to (?:load|resume) (?:session|configuration|thread)/i.test(detail)
+    || /session.*not found|unknown session|thread not found|queue_runtime_prompt_failed/i.test(detail)
+    || /acp agent exited before initialize completed/i.test(detail);
 }
 
 export function buildCodexSessionName(sessionKey: string, cwd: string, epoch: number): string {
@@ -148,10 +172,12 @@ function buildTimeoutMessage(
 
 export class CodexRunner {
   private readonly config: AppConfig;
+  private readonly runProcess: typeof runChildProcess;
   private readonly configuredSessions = new Set<string>();
 
-  constructor(config: AppConfig) {
+  constructor(config: AppConfig, deps?: { runProcess?: typeof runChildProcess }) {
     this.config = config;
+    this.runProcess = deps?.runProcess ?? runChildProcess;
   }
 
   private getPermissionArgs(): string[] {
@@ -177,7 +203,7 @@ export class CodexRunner {
     for (const [k, v] of settings) {
       if (!v) continue;
       try {
-        const res = await runChildProcess(
+        const res = await this.runProcess(
           this.config.acpxBin,
           ['--cwd', cwd, 'codex', 'set', '-s', sessionName, k, v],
           {
@@ -206,7 +232,7 @@ export class CodexRunner {
   }
 
   async ensureSession(cwd: string, sessionName: string, signal?: AbortSignal): Promise<void> {
-    const res = await runChildProcess(
+    const res = await this.runProcess(
       this.config.acpxBin,
       ['--cwd', cwd, 'codex', 'sessions', 'ensure', '-s', sessionName],
       {
@@ -227,7 +253,7 @@ export class CodexRunner {
   async closeSession(cwd: string, sessionName: string): Promise<void> {
     this.configuredSessions.delete(`${cwd}::${sessionName}`);
     try {
-      await runChildProcess(
+      await this.runProcess(
         this.config.acpxBin,
         ['--cwd', cwd, 'codex', 'sessions', 'close', sessionName],
         {
@@ -242,7 +268,59 @@ export class CodexRunner {
 
   async run(input: CodexRunInput): Promise<CodexRunResult> {
     const sessionName = buildCodexSessionName(input.sessionKey, input.cwd, input.epoch);
-    await this.ensureSession(input.cwd, sessionName, input.signal);
+    const first = await this.runOnce(input, sessionName);
+    if (first.aborted) {
+      throw new Error('任务已被用户通过 /stop 中断。');
+    }
+    if (first.timedOut) {
+      throw new Error(buildTimeoutMessage(this.config.codexBot.name, first.timeoutKind, this.config, first.streamedText));
+    }
+    if (first.ok) {
+      return { replyText: first.replyText, sessionName, epoch: input.epoch };
+    }
+
+    if (!first.streamedText.trim() && isRecoverableCodexSessionError(first.detail ?? '')) {
+      const nextEpoch = input.epoch + 1;
+      console.warn(
+        `[CodexRunner] Session ${sessionName} failed (${first.detail}), closing and retrying fresh (epoch ${nextEpoch}).`,
+      );
+      input.onProgress?.({ statusLine: '旧 Codex 会话不兼容或已失效，正在开启新会话重试...' });
+      await this.closeSession(input.cwd, sessionName);
+      const freshSessionName = buildCodexSessionName(input.sessionKey, input.cwd, nextEpoch);
+      const retry = await this.runOnce(input, freshSessionName);
+      if (retry.aborted) {
+        throw new Error('任务已被用户通过 /stop 中断。');
+      }
+      if (retry.timedOut) {
+        throw new Error(buildTimeoutMessage(this.config.codexBot.name, retry.timeoutKind, this.config, retry.streamedText));
+      }
+      if (retry.ok) {
+        return { replyText: retry.replyText, sessionName: freshSessionName, epoch: nextEpoch };
+      }
+      throw new Error(`Codex 执行失败: ${(retry.detail || '未知错误').slice(0, 800)}`);
+    }
+
+    throw new Error(`Codex 执行失败: ${(first.detail || '未知错误').slice(0, 800)}`);
+  }
+
+  private async runOnce(input: CodexRunInput, sessionName: string): Promise<{
+    ok: boolean;
+    aborted: boolean;
+    timedOut: boolean;
+    timeoutKind?: 'idle' | 'wall';
+    replyText: string;
+    streamedText: string;
+    detail?: string;
+  }> {
+    try {
+      await this.ensureSession(input.cwd, sessionName, input.signal);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      if (detail.includes('/stop')) {
+        return { ok: false, aborted: true, timedOut: false, replyText: '', streamedText: '' };
+      }
+      return { ok: false, aborted: false, timedOut: false, replyText: '', streamedText: '', detail };
+    }
     await this.applySessionModelConfig(input.cwd, sessionName, input.signal);
 
     const wrappedPrompt = buildCodexPrompt(input, this.config);
@@ -261,7 +339,7 @@ export class CodexRunner {
     const wallTimeoutMs =
       this.config.taskTimeoutSec > 0 ? (this.config.taskTimeoutSec + 30) * 1000 : 0;
 
-    const res = await runChildProcess(this.config.acpxBin, args, {
+    const res = await this.runProcess(this.config.acpxBin, args, {
       cwd: input.cwd,
       timeoutMs: wallTimeoutMs,
       idleTimeoutMs: this.config.idleTimeoutSec * 1000,
@@ -278,8 +356,8 @@ export class CodexRunner {
           return;
         }
 
-        if (parsed.error?.message) {
-          rpcError = parsed.error.message;
+        if (parsed.error) {
+          rpcError = formatAcpxRpcError(parsed.error);
           return;
         }
 
@@ -300,24 +378,22 @@ export class CodexRunner {
       },
     });
 
-    if (res.aborted) {
-      throw new Error('任务已被用户通过 /stop 中断。');
-    }
-    if (res.timedOut) {
-      throw new Error(
-        buildTimeoutMessage(this.config.codexBot.name, res.timeoutKind, this.config, streamedText),
-      );
+    if (res.aborted || res.timedOut) {
+      return {
+        ok: false, aborted: res.aborted, timedOut: res.timedOut, timeoutKind: res.timeoutKind,
+        replyText: '', streamedText,
+      };
     }
 
     const finalText = streamedText.trim();
     if (res.exitCode === 0 && !rpcError) {
       return {
+        ok: true, aborted: false, timedOut: false, streamedText,
         replyText: finalText || '（Codex 已执行完成，但未返回文本内容）',
-        sessionName,
       };
     }
 
     const detail = rpcError || res.stderr.trim() || finalText || res.stdout.trim() || `exitCode=${res.exitCode}`;
-    throw new Error(`Codex 执行失败: ${detail.slice(0, 800)}`);
+    return { ok: false, aborted: false, timedOut: false, replyText: '', streamedText, detail };
   }
 }

@@ -1049,6 +1049,9 @@ export class Orchestrator {
           onProgress,
         });
         rawReply = res.replyText;
+        if (typeof res.epoch === 'number' && res.epoch !== session.codexSessionEpoch) {
+          await this.stateStore.setCodexSessionEpoch(params.sessionKey, res.epoch);
+        }
       }
 
       finished = true;
