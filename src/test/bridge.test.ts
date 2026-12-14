@@ -27,7 +27,7 @@ import {
   validateSendableFilePath,
   type AtReplacement,
 } from '../mentions.js';
-import { Orchestrator, type AgyRunnerLike, type BotMessenger, type CodexRunnerLike } from '../orchestrator.js';
+import { Orchestrator, shouldDispatchParallelWorker, type AgyRunnerLike, type BotMessenger, type CodexRunnerLike } from '../orchestrator.js';
 import {
   APPEND_ONLY_INITIAL_PROGRESS,
   AppendOnlyProgressLog,
@@ -36,7 +36,7 @@ import {
   renderFriendlyErrorCard,
   renderFriendlyProgressBody,
 } from '../progress.js';
-import { AgyStreamAccumulator, buildAgyPrompt } from '../runners/agy-runner.js';
+import { AgyStreamAccumulator, buildAgyPrompt, type AgyRunInput } from '../runners/agy-runner.js';
 import { buildCodexSessionName, CodexRunner, isRecoverableCodexSessionError, type CodexRunInput } from '../runners/codex-runner.js';
 import { parsePsCpuTimeSeconds, runChildProcess, type RunnerProgress, type SpawnResult } from '../runners/process-utils.js';
 import { StateStore } from '../state.js';
@@ -580,6 +580,267 @@ async function flushMicrotasks(rounds = 40): Promise<void> {
   }
 }
 
+test('loadConfig defaults MAX_CONCURRENT_RUNS to three and accepts positive overrides', () => {
+  const previous = process.env.MAX_CONCURRENT_RUNS;
+  const options = { requireBothApps: false, envFile: '/nonexistent/.env' };
+  try {
+    delete process.env.MAX_CONCURRENT_RUNS;
+    assert.equal(loadConfig(options).maxConcurrentRuns, 3);
+    process.env.MAX_CONCURRENT_RUNS = '5';
+    assert.equal(loadConfig(options).maxConcurrentRuns, 5);
+    process.env.MAX_CONCURRENT_RUNS = '0';
+    assert.equal(loadConfig(options).maxConcurrentRuns, 3);
+  } finally {
+    if (previous === undefined) delete process.env.MAX_CONCURRENT_RUNS;
+    else process.env.MAX_CONCURRENT_RUNS = previous;
+  }
+});
+
+test('shouldDispatchParallelWorker prioritizes relay and sender checks before prompt heuristics', () => {
+  const base = { chatType: 'group', senderRole: 'user', activeSenderKey: 'A', incomingSenderKey: 'A' } as const;
+  const different = { ...base, incomingSenderKey: 'B' };
+  const serial = { parallel: false };
+  for (const senderRole of ['agy', 'codex'] as const) {
+    assert.deepEqual(shouldDispatchParallelWorker({ ...different, senderRole, prompt: 'https://example.org' }), serial);
+  }
+  assert.deepEqual(shouldDispatchParallelWorker({ ...different, prompt: '好' }), { parallel: true, reason: 'different-sender' });
+  assert.deepEqual(shouldDispatchParallelWorker({ ...different, chatType: 'p2p', prompt: '好' }), serial);
+  for (const prompt of ['继续 HTTPS://example.org', '[飞书图片]', '[钉钉语音]', '[Telegram文件]', '[视频]', '[企微附件]']) {
+    assert.deepEqual(shouldDispatchParallelWorker({ ...base, prompt }), { parallel: true, reason: 'url-or-media' });
+  }
+  for (const prompt of ['继续', '选 A！', 'ok?', '随便问问', '刚才' + '文'.repeat(30), '选' + ' '.repeat(30) + '一', '文'.repeat(27) + ' ']) {
+    assert.deepEqual(shouldDispatchParallelWorker({ ...base, prompt }), serial);
+  }
+  assert.deepEqual(shouldDispatchParallelWorker({ ...base, prompt: '文'.repeat(28) }), { parallel: true, reason: 'independent-prompt' });
+});
+
+test('StateStore loads legacy state and persists only the 200 newest message routes', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-routes-'));
+  const file = path.join(tmpDir, 'state.json');
+  fs.writeFileSync(file, JSON.stringify({ version: 1, sessions: {} }));
+  const stateStore = new StateStore(file, tmpDir);
+  t.after(async () => {
+    await stateStore.save();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+  });
+  assert.equal(stateStore.getMessageRoute(undefined), undefined);
+  assert.equal(stateStore.getMessageRoute('old'), undefined);
+  const route = { sessionKey: 'room', targetBot: 'agy', agyConversationId: 'worker' } as const;
+  await stateStore.recordMessageRoutes(['old', '', 'keep'], route);
+  const old = stateStore.getMessageRoute('old')!;
+  assert.ok(Number.isFinite(Date.parse(old.updatedAt)));
+  old.updatedAt = '2000-01-01T00:00:00.000Z';
+  await stateStore.recordMessageRoutes(Array.from({ length: 199 }, (_, i) => String(i)), route);
+  const restored = new StateStore(file, tmpDir);
+  assert.equal(restored.getMessageRoute('old'), undefined);
+  assert.equal(restored.getMessageRoute(''), undefined);
+  assert.equal(restored.getMessageRoute('keep')?.agyConversationId, 'worker');
+  assert.equal(restored.getMessageRoute('198')?.sessionKey, 'room');
+  assert.equal(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8')).messageRoutes).length, 200);
+});
+
+async function waitForDispatch(check: () => boolean): Promise<void> {
+  for (let i = 0; i < 200 && !check(); i += 1) await flushMicrotasks(1);
+  assert.ok(check(), 'Timed out waiting for the expected turn or card');
+}
+
+function setupDispatch(t: TestContext, options: {
+  maxConcurrentRuns?: number;
+  dingTalk?: boolean;
+  botId?: BotId;
+  freshFinal?: boolean;
+} = {}) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-dispatch-'));
+  const config = createTestConfig(tmpDir);
+  const stateStore = new StateStore(config.stateFile, tmpDir);
+  const channel = options.dingTalk ? 'dingtalk' : 'feishu';
+  if (options.dingTalk) {
+    config.dingtalk = {
+      singleBotMode: true, defaultBotId: 'agy', agyBotName: 'Antigravity', codexBotName: 'Codex',
+      cardContentKey: 'content', allowedChatIds: new Set(), allowedUserIds: new Set(),
+    };
+  }
+  const agyBot = new MockBotMessenger('agy', 'ou_agy_bot', 'Antigravity', channel);
+  const codexBot = new MockBotMessenger('codex', 'ou_codex_bot', 'Codex', channel);
+  const botId = options.botId ?? 'agy';
+  const bot = botId === 'agy' ? agyBot : codexBot;
+  if (options.dingTalk) Object.assign(bot, { appendOnlyCardStream: true });
+  const session = stateStore.getSession(options.dingTalk ? 'dt:room' : 'room');
+  session.agyConversationId = 'primary';
+  session.codexSessionEpoch = 4;
+  const runs: Array<{ input: AgyRunInput | CodexRunInput; release: () => void }> = [];
+  const completed: string[] = [];
+  t.mock.method(bot, 'removeReaction', async (id: string) => { completed.push(id); });
+  const block = (input: AgyRunInput | CodexRunInput) => new Promise<void>((release) => {
+    runs.push({ input, release });
+    input.signal?.addEventListener('abort', () => release(), { once: true });
+  });
+  const orchestrator = new Orchestrator({
+    config, stateStore, agyBot, codexBot,
+    maxConcurrentRuns: options.maxConcurrentRuns,
+    progressPatchIntervalMs: 1,
+    finalNewMessageAfterSec: options.freshFinal ? 1 : 0,
+    agyRunner: {
+      async run(input) {
+        await block(input);
+        return { replyText: '完成 ' + input.prompt, conversationId: input.conversationId ?? 'worker' };
+      },
+    },
+    codexRunner: {
+      async run(input) {
+        await block(input);
+        return { replyText: '完成 ' + input.prompt, sessionName: 'test', epoch: input.epoch + 1 };
+      },
+      async closeSession() {},
+    },
+  });
+  t.after(async () => {
+    await orchestrator.shutdown();
+    await stateStore.save();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+  });
+  const send = (messageId: string, text: string, overrides: Partial<IncomingMessage> = {}) =>
+    orchestrator.handleIncomingMessage({
+      botId, messageId, chatId: 'room', chatType: 'group', senderType: 'user', senderUserId: 'A',
+      messageType: 'text', text, mentionedSelf: true, mentions: [], ...overrides,
+    });
+  const start = async (messageId: string, text: string, overrides?: Partial<IncomingMessage>) => {
+    const index = runs.length;
+    await send(messageId, text, overrides);
+    await waitForDispatch(() => Boolean(runs[index]));
+    return runs[index].input;
+  };
+  const finish = async (index: number, messageId: string) => {
+    runs[index].release();
+    await waitForDispatch(() => completed.includes(messageId));
+  };
+  return { send, start, finish, runs, completed, bot, session, stateStore };
+}
+
+test('Orchestrator lets a second group sender finish a short task without changing the primary conversation', async (t) => {
+  const { start, finish, session, completed, bot } = setupDispatch(t);
+  assert.equal((await start('a', '主任务') as AgyRunInput).conversationId, 'primary');
+  const worker = await start('b', '好', { senderUserId: 'B' }) as AgyRunInput;
+  assert.equal(worker.conversationId, undefined);
+  await finish(1, 'b');
+  assert.deepEqual(completed, ['b']);
+  assert.equal(session.agyConversationId, 'primary');
+  const card = bot.sent.find((m) => m.replyTo === 'b');
+  assert.ok(bot.patches.some((p) => p.messageId === card?.id && p.markdown === '完成 好'));
+  await finish(0, 'a');
+});
+
+test('Orchestrator runs a same-sender URL immediately and resumes its quoted reply while the primary is busy', async (t) => {
+  const { start, send, finish, completed, bot, session, stateStore, runs } = setupDispatch(t, { freshFinal: true });
+  await start('a', '主任务');
+  const worker = await start('b', 'https://example.org') as AgyRunInput;
+  assert.equal(worker.conversationId, undefined);
+  const progress = bot.sent.find((m) => m.replyTo === 'b')!;
+  assert.match(progress.text, /已为你开启独立会话并行处理/);
+  await finish(1, 'b');
+  assert.deepEqual(completed, ['b']);
+  const reply = bot.sent.find((m) => m.replyTo === 'b' && m.text.startsWith('完成'))!;
+  assert.equal(stateStore.getMessageRoute(progress.id)?.agyConversationId, 'worker');
+  const resumed = await start('c', '继续', { parentId: reply.id }) as AgyRunInput;
+  assert.equal(resumed.conversationId, 'worker');
+  assert.doesNotMatch(bot.sent.find((m) => m.replyTo === 'c')!.text, /开启独立会话/);
+  await send('d', 'https://example.org/next', { rootId: progress.id });
+  assert.match(bot.sent.find((m) => m.replyTo === 'd')!.text, /已为你排队/);
+  await finish(2, 'c');
+  await waitForDispatch(() => runs.length === 4);
+  assert.equal((runs[3].input as AgyRunInput).conversationId, 'worker');
+  await finish(3, 'd');
+  assert.equal(session.agyConversationId, 'primary');
+  await finish(0, 'a');
+});
+
+test('Orchestrator serializes a continuation on the primary queue', async (t) => {
+  const { start, send, finish, runs, bot } = setupDispatch(t);
+  await start('a', '主任务');
+  await send('b', '继续');
+  assert.match(bot.sent.find((m) => m.replyTo === 'b')!.text, /前面有 \*\*1 个任务正在处理\*\*/);
+  assert.equal(runs.length, 1);
+  await finish(0, 'a');
+  await waitForDispatch(() => runs.length === 2);
+  assert.equal((runs[1].input as AgyRunInput).conversationId, 'primary');
+  await finish(1, 'b');
+});
+
+test('Orchestrator queues excess independent tasks and reuses freed worker capacity', async (t) => {
+  const { start, send, finish, runs, bot } = setupDispatch(t, { maxConcurrentRuns: 2 });
+  await start('a', '主任务');
+  await start('b', '[图片]');
+  await send('c', 'https://example.org');
+  assert.equal(runs.length, 2);
+  assert.match(bot.sent.find((m) => m.replyTo === 'c')!.text, /已达并行上限 2/);
+  await finish(1, 'b');
+  await start('d', '[文件]');
+  await finish(2, 'd');
+  await finish(0, 'a');
+  await waitForDispatch(() => runs.length === 4);
+  assert.equal(runs[3].input.prompt, 'https://example.org');
+  await finish(3, 'c');
+});
+
+test('Orchestrator restores a quoted Codex worker key and recovered epoch without touching the primary epoch', async (t) => {
+  const { start, finish, session, bot } = setupDispatch(t, { botId: 'codex' });
+  await start('a', '主任务');
+  const worker = await start('b', '[文件]') as CodexRunInput;
+  assert.match(worker.sessionKey, /^room::worker::/);
+  assert.equal(worker.epoch, 1);
+  await finish(1, 'b');
+  const rootId = bot.sent.find((m) => m.replyTo === 'b')!.id;
+  const resumed = await start('c', '继续', { parentId: 'missing', rootId }) as CodexRunInput;
+  assert.equal(resumed.sessionKey, worker.sessionKey);
+  assert.equal(resumed.epoch, 2);
+  await finish(2, 'c');
+  assert.equal(session.codexSessionEpoch, 4);
+  await finish(0, 'a');
+  assert.equal(session.codexSessionEpoch, 5);
+});
+
+test('Orchestrator /status summarizes both runs and /stop aborts both within the session', async (t) => {
+  const { start, send, finish, bot, completed } = setupDispatch(t);
+  const first = await start('a', '主任务');
+  const second = await start('b', '[文件]');
+  const other = await start('other', '其他群', { chatId: 'other' });
+  await send('status', '/status');
+  const status = bot.sent.find((m) => m.replyTo === 'status')!.text;
+  assert.match(status, /并行运行中（2 个任务，排队 2）/);
+  assert.match(status, /「主任务」.*「\[文件\]」/s);
+  assert.doesNotMatch(status, /其他群/);
+  await send('stop', '/stop');
+  assert.match(bot.sent.find((m) => m.replyTo === 'stop')!.text, /共停止 2 个运行中的任务/);
+  assert.ok(first.signal?.aborted && second.signal?.aborted);
+  assert.equal(other.signal?.aborted, false);
+  await waitForDispatch(() => completed.length === 2);
+  await finish(2, 'other');
+});
+
+test('DingTalk parallel worker progress appends strictly to its own initial header', async (t) => {
+  const { start, finish, bot } = setupDispatch(t, { dingTalk: true });
+  await start('a', '主任务');
+  const worker = await start('b', '[钉钉图片]');
+  const card = bot.sent.find((m) => m.replyTo === 'b')!;
+  const header = '> ✨ **已收到，已为你开启独立会话并行处理中** · 发送 `/stop` 可随时取消';
+  assert.equal(card.text, header);
+  const patches = () => bot.patches.filter((p) => p.messageId === card.id && p.opts?.template === 'wathet');
+  let previous = header;
+  for (const focus of ['读取图片', '提取文字']) {
+    const count = patches().length;
+    worker.onProgress?.({ focus });
+    await waitForDispatch(() => patches().length > count);
+    const next = patches().at(-1)!.markdown;
+    assert.ok(next.startsWith(previous) && next.length > previous.length);
+    previous = next;
+  }
+  const log = new AppendOnlyProgressLog(0, header);
+  log.appendCapNotice(10);
+  assert.equal(log.reset(1000), header);
+  await finish(1, 'b');
+  await finish(0, 'a');
+});
+
 test('Orchestrator persists the recovered Codex epoch across restarts', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-codex-epoch-'));
   const config = createTestConfig(tmpDir);
@@ -612,9 +873,9 @@ test('Orchestrator persists the recovered Codex epoch across restarts', async (t
 
 test('Orchestrator streams progress patches, uploads [SEND_FILE], relays @Codex -> @Antigravity, and enforces MAX_BOT_HOPS', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-bridge-test-'));
+  const config = createTestConfig(tmpDir, 2);
+  const stateStore = new StateStore(config.stateFile, tmpDir);
   try {
-    const config = createTestConfig(tmpDir, 2);
-    const stateStore = new StateStore(config.stateFile, tmpDir);
     const agyBot = new MockBotMessenger('agy', 'ou_agy_bot', 'Antigravity');
     const codexBot = new MockBotMessenger('codex', 'ou_codex_bot', 'Codex');
 
@@ -684,15 +945,16 @@ test('Orchestrator streams progress patches, uploads [SEND_FILE], relays @Codex 
     assert.equal(agyBot.uploadedFiles[0].rawPath, `${tmpDir}/overview.html`);
     assert.ok(agyBot.sent.some((m) => m.text.includes('接力上限')));
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await stateStore.save();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
 
 test('Orchestrator handles /status once across both bots via shared messageId dedup', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-bridge-slash-'));
+  const config = createTestConfig(tmpDir, 6);
+  const stateStore = new StateStore(config.stateFile, tmpDir);
   try {
-    const config = createTestConfig(tmpDir, 6);
-    const stateStore = new StateStore(config.stateFile, tmpDir);
     const agyBot = new MockBotMessenger('agy', 'ou_agy_bot', 'Antigravity');
     const codexBot = new MockBotMessenger('codex', 'ou_codex_bot', 'Codex');
 
@@ -723,7 +985,8 @@ test('Orchestrator handles /status once across both bots via shared messageId de
     assert.equal(codexBot.sent.length, 0);
     assert.ok(agyBot.sent[0].text.includes(tmpDir));
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await stateStore.save();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
 
@@ -837,9 +1100,9 @@ test('runChildProcess preserves wall and abort deadlines during idle activity ch
 
 test('Orchestrator does not relay @Codex inside 1-on-1 p2p DM chats', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-bridge-p2p-'));
+  const config = createTestConfig(tmpDir, 6);
+  const stateStore = new StateStore(config.stateFile, tmpDir);
   try {
-    const config = createTestConfig(tmpDir, 6);
-    const stateStore = new StateStore(config.stateFile, tmpDir);
     const agyBot = new MockBotMessenger('agy', 'ou_agy_bot', 'Antigravity');
     const codexBot = new MockBotMessenger('codex', 'ou_codex_bot', 'Codex');
 
@@ -892,7 +1155,8 @@ test('Orchestrator does not relay @Codex inside 1-on-1 p2p DM chats', async () =
     assert.equal(codexRuns, 0);
     assert.equal(codexBot.sent.length, 0);
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await stateStore.save();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
 
@@ -1047,20 +1311,20 @@ test('normalizeTelegramUpdate handles DM, group @mention, reply-to-bot, forum th
 
 test('Orchestrator in telegram mode isolates tg: sessions, enforces allowlists, relays via @username, and blocks DM relay', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-bridge-test-'));
+  const config: AppConfig = {
+    ...createTestConfig(tmpDir, 2),
+    feishuEnabled: false,
+    telegramEnabled: true,
+    telegram: {
+      agyBot: { id: 'agy', name: 'Antigravity', token: 'tg_agy_tok' },
+      codexBot: { id: 'codex', name: 'Codex', token: 'tg_codex_tok' },
+      allowedChatIds: new Set(['-100123']),
+      allowedUserIds: new Set(['42']),
+      apiBaseUrl: 'https://api.telegram.org',
+    },
+  };
+  const stateStore = new StateStore(config.stateFile, tmpDir);
   try {
-    const config: AppConfig = {
-      ...createTestConfig(tmpDir, 2),
-      feishuEnabled: false,
-      telegramEnabled: true,
-      telegram: {
-        agyBot: { id: 'agy', name: 'Antigravity', token: 'tg_agy_tok' },
-        codexBot: { id: 'codex', name: 'Codex', token: 'tg_codex_tok' },
-        allowedChatIds: new Set(['-100123']),
-        allowedUserIds: new Set(['42']),
-        apiBaseUrl: 'https://api.telegram.org',
-      },
-    };
-    const stateStore = new StateStore(config.stateFile, tmpDir);
     const agyBot = new MockBotMessenger('agy', '1001', 'Antigravity', 'telegram', 'agy_test_bot');
     const codexBot = new MockBotMessenger('codex', '1002', 'Codex', 'telegram', 'codex_test_bot');
 
@@ -1137,7 +1401,8 @@ test('Orchestrator in telegram mode isolates tg: sessions, enforces allowlists, 
     assert.ok(agyBot.patches.some((p) => p.markdown.includes('@codex_test_bot')));
     assert.ok(codexBot.patches.some((p) => p.markdown.includes('@agy_test_bot')));
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await stateStore.save();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
 
@@ -1267,9 +1532,9 @@ test('Orchestrator caps intermediate patches and falls back to sendMarkdownCard 
 
 test('Orchestrator sends a fresh final notification card when elapsed >= finalNewMessageAfterSec', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-fresh-final-'));
+  const config = createTestConfig(tmpDir, 2);
+  const stateStore = new StateStore(config.stateFile, tmpDir);
   try {
-    const config = createTestConfig(tmpDir, 2);
-    const stateStore = new StateStore(config.stateFile, tmpDir);
     const agyBot = new MockBotMessenger('agy', 'ou_agy_bot', 'Antigravity');
     const codexBot = new MockBotMessenger('codex', 'ou_codex_bot', 'Codex');
 
@@ -1320,7 +1585,8 @@ test('Orchestrator sends a fresh final notification card when elapsed >= finalNe
     const archivedProgress = agyBot.patches.find((p) => p.markdown.includes('完整结果已发送至下方新消息'));
     assert.match(archivedProgress?.opts?.footer ?? '', /^⏱️ 用时 \d+秒$/);
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await stateStore.save();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
 
@@ -1415,9 +1681,9 @@ test('Orchestrator sends fresh error cards for long turns and finalizes short an
 
 test('Orchestrator.shutdown aborts active runs and updates in-flight progress card', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-shutdown-'));
+  const config = createTestConfig(tmpDir, 2);
+  const stateStore = new StateStore(config.stateFile, tmpDir);
   try {
-    const config = createTestConfig(tmpDir, 2);
-    const stateStore = new StateStore(config.stateFile, tmpDir);
     const agyBot = new MockBotMessenger('agy', 'ou_agy_bot', 'Antigravity');
     const codexBot = new MockBotMessenger('codex', 'ou_codex_bot', 'Codex');
 
@@ -1473,7 +1739,8 @@ test('Orchestrator.shutdown aborts active runs and updates in-flight progress ca
     assert.ok(agyBot.patches.some((p) => p.markdown.includes('测试重启中断通知')));
     assert.equal(agyBot.sent.length, 1);
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await stateStore.save();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   }
 });
 
@@ -1955,8 +2222,12 @@ test('Orchestrator shows the active step and then the concrete focus in live car
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-queue-steps-'));
   let now = Date.now();
   t.mock.method(Date, 'now', () => now);
-  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
   const config = createTestConfig(tmpDir);
+  const stateStore = new StateStore(config.stateFile, tmpDir);
+  t.after(async () => {
+    await stateStore.save();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+  });
   const agyBot = new MockBotMessenger('agy', 'ou_agy_bot', 'Antigravity');
   const acc = new AgyStreamAccumulator();
   let releaseFirst!: () => void;
@@ -1966,7 +2237,7 @@ test('Orchestrator shows the active step and then the concrete focus in live car
   let onProgress: ((update: RunnerProgress) => void) | undefined;
   const orchestrator = new Orchestrator({
     config,
-    stateStore: new StateStore(config.stateFile, tmpDir),
+    stateStore,
     agyBot,
     codexBot: new MockBotMessenger('codex', 'ou_codex_bot', 'Codex'),
     agyRunner: {

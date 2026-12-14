@@ -191,7 +191,8 @@ const STEP_DONE_PREFIXES: Partial<Record<ProgressStep['status'], string>> = {
  * streaming card API (such as DingTalk AI Card) only appends character deltas.
  */
 export class AppendOnlyProgressLog {
-  private text = APPEND_ONLY_INITIAL_PROGRESS;
+  private readonly initialText: string;
+  private text: string;
   private lastAppendAt: number;
   private planShown = false;
   private progressHeaderShown = false;
@@ -204,7 +205,9 @@ export class AppendOnlyProgressLog {
   private capNoted = false;
   private quietKeepAliveCount = 0;
 
-  constructor(startedAt: number) {
+  constructor(startedAt: number, initialText = APPEND_ONLY_INITIAL_PROGRESS) {
+    this.initialText = initialText;
+    this.text = initialText;
     this.lastAppendAt = startedAt;
   }
 
@@ -213,7 +216,7 @@ export class AppendOnlyProgressLog {
   }
 
   reset(nowMs: number): string {
-    this.text = APPEND_ONLY_INITIAL_PROGRESS;
+    this.text = this.initialText;
     this.lastAppendAt = nowMs;
     this.planShown = false;
     this.progressHeaderShown = false;

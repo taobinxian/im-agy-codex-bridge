@@ -21,12 +21,23 @@ export interface SessionState {
   recentMessages: RecentMessage[];
 }
 
+export interface MessageRoute {
+  sessionKey: string;
+  targetBot: BotId;
+  agyConversationId?: string;
+  codexSessionKey?: string;
+  codexEpoch?: number;
+  updatedAt: string;
+}
+
 interface PersistedState {
   version: 1;
   sessions: Record<string, SessionState>;
+  messageRoutes?: Record<string, MessageRoute>;
 }
 
 const MAX_RECENT_MESSAGES = 15;
+const MAX_MESSAGE_ROUTES = 200;
 
 export class StateStore {
   private readonly filePath: string;
@@ -51,12 +62,32 @@ export class StateStore {
         return {
           version: 1,
           sessions: parsed.sessions as Record<string, SessionState>,
+          messageRoutes: parsed.messageRoutes,
         };
       }
     } catch (err) {
       console.warn(`[StateStore] Failed to load state file ${this.filePath}, starting fresh:`, err);
     }
     return { version: 1, sessions: {} };
+  }
+
+  getMessageRoute(messageId: string | undefined): MessageRoute | undefined {
+    const routes = this.state.messageRoutes;
+    return messageId && routes && Object.hasOwn(routes, messageId) ? routes[messageId] : undefined;
+  }
+
+  async recordMessageRoutes(messageIds: string[], route: Omit<MessageRoute, 'updatedAt'>): Promise<void> {
+    const routes = this.state.messageRoutes ??= {};
+    const updatedAt = new Date().toISOString();
+    for (const id of messageIds) {
+      if (id) routes[id] = { ...route, updatedAt };
+    }
+    const ids = Object.keys(routes);
+    if (ids.length > MAX_MESSAGE_ROUTES) {
+      ids.sort((a, b) => routes[a].updatedAt.localeCompare(routes[b].updatedAt));
+      for (const id of ids.slice(0, -MAX_MESSAGE_ROUTES)) delete routes[id];
+    }
+    await this.save();
   }
 
   getSession(sessionKey: string): SessionState {

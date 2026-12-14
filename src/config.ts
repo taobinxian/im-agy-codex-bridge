@@ -139,6 +139,7 @@ export interface AppConfig {
   taskTimeoutSec: number;
   idleTimeoutSec: number;
   maxBotHops: number;
+  maxConcurrentRuns?: number;
   blockedPathPatterns: string[];
   stateFile: string;
 }
@@ -539,6 +540,7 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     taskTimeoutSec: parseNonNegativeInt(process.env.TASK_TIMEOUT_SEC, 0),
     idleTimeoutSec: parsePositiveInt(process.env.IDLE_TIMEOUT_SEC, 900),
     maxBotHops: parsePositiveInt(process.env.MAX_BOT_HOPS, 6),
+    maxConcurrentRuns: parsePositiveInt(process.env.MAX_CONCURRENT_RUNS, 3),
     blockedPathPatterns: [
       ...parseCsvSet(process.env.BLOCKED_PATH_PATTERNS),
       ...weixinFiles.filter((file): file is string => Boolean(file))
