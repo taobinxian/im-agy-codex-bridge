@@ -299,6 +299,7 @@ export function buildAgyPrompt(input: AgyRunInput, config: AppConfig): string {
     ...displayRules,
     '执行多步骤或耗时任务时，请调用 `update_steps`（列出 3～6 个通俗中文步骤）和 `update_focus`（说明此刻具体在做什么），面向普通用户用大白话表达，避免出现英文工具名、文件名或技术术语。',
     '执行命令时的 toolSummary 也请使用简短中文短语（如“检查服务器配置”“上传网页文件”），便于实时展示给用户。',
+    '【定时提醒红线】当前运行在 IM 桥接无头模式（agy -p），只要会话内挂着未触发的 schedule(DurationSeconds=...) 定时器，进程就不会结束、消息也发不出去。严禁使用 schedule 挂分钟级/小时级延时提醒；需要定时提醒或周期任务时，改用系统 launchd/crontab、钉钉日程/待办（dws）或独立后台脚本，并立即结束本轮回复用户。',
     ``,
     ...collaborationSection,
     ``,

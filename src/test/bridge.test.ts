@@ -397,6 +397,8 @@ test('buildAgyPrompt asks for concrete progress in plain Chinese on every channe
       cwd: os.tmpdir(), prompt: '核对订单', senderName: '用户', senderRole: 'user', channel, recentMessages: [],
     }, config);
     assert.ok(prompt.includes(instruction), channel);
+    assert.ok(prompt.includes('【定时提醒红线】'), channel);
+    assert.ok(prompt.includes('严禁使用 schedule 挂分钟级/小时级延时提醒'), channel);
   }
 });
 
