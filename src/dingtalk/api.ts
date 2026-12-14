@@ -143,6 +143,78 @@ export function sendOtoRobotMessage(
   );
 }
 
+const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024;
+
+function dispositionFileName(header: string | null): string | undefined {
+  if (!header) return;
+  const encoded = /(?:^|;)\s*filename\*\s*=\s*UTF-8'[^']*'([^;]+)/i.exec(header);
+  if (encoded) {
+    try {
+      return decodeURIComponent(encoded[1].trim());
+    } catch {
+      // Fall back to the plain filename for malformed percent escapes.
+    }
+  }
+  const plain = /(?:^|;)\s*filename\s*=\s*(?:"([^"]*)"|([^;]*))/i.exec(header);
+  return (plain?.[1] ?? plain?.[2])?.trim();
+}
+
+async function readDownload(response: Response): Promise<Buffer> {
+  const tooLarge = '文件超过 50 MB 上限';
+  if (Number(response.headers.get('content-length')) > MAX_DOWNLOAD_BYTES) {
+    await response.body?.cancel();
+    throw new Error(tooLarge);
+  }
+  const reader = response.body?.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  if (reader) {
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > MAX_DOWNLOAD_BYTES) {
+          await reader.cancel();
+          throw new Error(tooLarge);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+  if (!size) throw new Error('钉钉返回的文件为空');
+  return Buffer.concat(chunks, size);
+}
+
+export async function downloadDingTalkRobotFile(
+  accessToken: string, opts: { downloadCode: string; robotCode: string }, fetchImpl = fetch,
+): Promise<{ buffer: Buffer; contentType?: string; fileName?: string }> {
+  const { downloadUrl } = await jsonRequest<DingTalkResult & { downloadUrl?: string }>(
+    fetchImpl, API_BASE + '/v1.0/robot/messageFiles/download', 'messageFiles/download', opts, accessToken,
+  );
+  if (typeof downloadUrl !== 'string' || !/^https:\/\//i.test(downloadUrl) || !URL.canParse(downloadUrl)) {
+    throw new Error('钉钉未返回有效的 HTTPS downloadUrl');
+  }
+  const url = new URL(downloadUrl);
+  if (url.username || url.password) throw new Error('钉钉 downloadUrl 含有凭据');
+
+  return withDingTalkRetry(async () => {
+    // The signed URL is sufficient. Never forward the robot token or follow an unchecked redirect.
+    const response = await fetchImpl(url.href, { signal: AbortSignal.timeout(60_000), redirect: 'error' });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new DingTalkHttpError('file download', response.status);
+    }
+    return {
+      buffer: await readDownload(response),
+      contentType: response.headers.get('content-type') ?? undefined,
+      fileName: dispositionFileName(response.headers.get('content-disposition')),
+    };
+  });
+}
+
 export async function uploadDingTalkMedia(
   accessToken: string, filePath: string, mediaType: 'image' | 'file', fetchImpl = fetch,
 ): Promise<string> {

@@ -1,3 +1,6 @@
+import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { DWClient, TOPIC_ROBOT } from 'dingtalk-stream';
 import type {
@@ -7,10 +10,16 @@ import type { BotId, DingTalkBotAppConfig } from '../config.js';
 import {
   chunkMessage, formatPlainAtMentions, matchKnownMentions, validateSendableFilePath, type AtReplacement, type AtUserDirective,
 } from '../mentions.js';
+import { formatElapsedDuration } from '../progress.js';
 import {
-  createAndDeliverAiCard, DingTalkTokenCache, sendGroupRobotMessage, sendOtoRobotMessage,
+  createAndDeliverAiCard, DingTalkTokenCache, downloadDingTalkRobotFile, sendGroupRobotMessage, sendOtoRobotMessage,
   sendSessionWebhookMarkdown, sendSessionWebhookText, streamAiCard, updateAiCardData, uploadDingTalkMedia,
 } from './api.js';
+
+interface PictureContent {
+  downloadCode?: string;
+  pictureDownloadCode?: string;
+}
 
 export interface DingTalkRobotPayload {
   conversationType: string;
@@ -18,7 +27,15 @@ export interface DingTalkRobotPayload {
   msgId: string;
   msgtype: string;
   text?: { content?: string };
-  content?: { richText?: Array<{ type?: string; text?: string }>; recognition?: string };
+  content?: PictureContent & {
+    richText?: Array<PictureContent & { type?: string; text?: string }>;
+    recognition?: string;
+    fileName?: string;
+    spaceId?: string | number;
+    fileId?: string | number;
+    videoType?: string;
+    duration?: number;
+  };
   senderStaffId?: string;
   senderId?: string;
   senderNick?: string;
@@ -32,30 +49,67 @@ export interface DingTalkRobotPayload {
   robotCode?: string;
 }
 
+interface InboundResource {
+  kind: 'image' | 'file' | 'audio' | 'video';
+  downloadCode: string;
+  fileName?: string;
+  videoType?: string;
+  duration?: number;
+}
+
+type InboundPart = string | InboundResource;
+
+function inboundParts({ msgtype, text, content }: DingTalkRobotPayload): InboundPart[] {
+  if (msgtype === 'text') return [text?.content ?? ''];
+  if (!content) return [];
+  const parts: InboundPart[] = [];
+  if (msgtype === 'richText' || msgtype === 'picture') {
+    const nodes = msgtype === 'picture' ? [content] : content.richText;
+    if (!Array.isArray(nodes)) return [];
+    let caption = '';
+    for (const node of nodes) {
+      if (!node || typeof node !== 'object') continue;
+      if ('text' in node && typeof node.text === 'string') caption += node.text;
+      const code = node.downloadCode || node.pictureDownloadCode;
+      if (typeof code !== 'string' || !code.trim()) continue;
+      if (caption) parts.push(caption);
+      parts.push({ kind: 'image', downloadCode: code });
+      caption = '';
+    }
+    if (caption) parts.push(caption);
+  } else if (msgtype === 'audio' || msgtype === 'video' || msgtype === 'file') {
+    const { downloadCode, recognition, duration, fileName, videoType } = content;
+    if (msgtype === 'audio' && typeof recognition === 'string') parts.push(recognition);
+    if (typeof downloadCode === 'string' && downloadCode.trim()) {
+      parts.push({ kind: msgtype, downloadCode, duration, fileName, videoType });
+    }
+  }
+  return parts;
+}
+
 export function normalizeDingTalkRobotMessage(
   raw: DingTalkRobotPayload, botId: BotId, botDisplayName: string,
 ): IncomingMessage | null {
+  return parseRobotMessage(raw, botId, botDisplayName)?.msg ?? null;
+}
+
+function parseRobotMessage(raw: DingTalkRobotPayload, botId: BotId, botDisplayName: string) {
   if (!raw.conversationId || !raw.msgId || !['1', '2'].includes(raw.conversationType)) return null;
   const chatType = raw.conversationType === '1' ? 'p2p' : 'group';
-  let text = '';
-  if (raw.msgtype === 'text') {
-    text = raw.text?.content ?? '';
-  } else if (raw.msgtype === 'richText') {
-    text = raw.content?.richText?.map((node) => node.text ?? '').join('') ?? '';
-  } else if (raw.msgtype === 'audio') {
-    text = raw.content?.recognition ?? '';
-  }
+  const parts = inboundParts(raw);
 
   const escapedName = botDisplayName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const ownMention = new RegExp(`^@${escapedName}(?=$|[\\s:：,，])[:：,，]?\\s*`, 'iu');
-  text = text.trim().replace(ownMention, '').trim();
-  if (!text) return null;
+  const firstText = parts.findIndex((part) => typeof part === 'string');
+  if (typeof parts[firstText] === 'string') parts[firstText] = parts[firstText].trimStart().replace(ownMention, '');
+  const text = parts.filter((part) => typeof part === 'string').join('').trim();
+  if (!text && !parts.some((part) => typeof part !== 'string')) return null;
   const senderUserId = raw.senderStaffId || raw.senderId;
   const mentionedStaffIds = new Set<string>();
   for (const entry of raw.atUsers ?? []) {
     if (entry.staffId && entry.dingtalkId !== raw.chatbotUserId) mentionedStaffIds.add(entry.staffId);
   }
-  return {
+  const msg: IncomingMessage = {
     channel: 'dingtalk',
     botId,
     chatId: raw.conversationId,
@@ -72,6 +126,7 @@ export function normalizeDingTalkRobotMessage(
     mentionedSelf: chatType === 'p2p' || Boolean(raw.isInAtList) || chatType === 'group',
     mentions: [...mentionedStaffIds].map((id) => ({ key: id, openId: id, name: id })),
   };
+  return { msg, parts };
 }
 
 type StreamClient = Pick<DWClient, 'registerCallbackListener' | 'socketCallBackResponse' | 'connect' | 'disconnect'>;
@@ -88,6 +143,58 @@ function renderMarkdown(markdown: string, opts?: MarkdownCardOptions, prefix?: s
   return [opts?.title && `**${opts.title}**`, prefix, markdown.trim(), opts?.footer].filter(Boolean).join('\n\n');
 }
 
+const inboundLabels = { image: '图片', video: '视频', audio: '语音', file: '文件' };
+const inboundExtensions = { image: '.png', video: '.mp4', audio: '.opus', file: '.bin' };
+const mimeExtensions = new Map([
+  ['image/jpeg', '.jpg'], ['image/png', '.png'], ['image/webp', '.webp'], ['image/gif', '.gif'],
+  ['video/mp4', '.mp4'], ['video/quicktime', '.mov'], ['audio/ogg', '.ogg'], ['audio/opus', '.opus'],
+  ['audio/mpeg', '.mp3'], ['audio/wav', '.wav'], ['audio/x-wav', '.wav'], ['audio/amr', '.amr'],
+  ['audio/mp4', '.m4a'], ['application/pdf', '.pdf'], ['application/zip', '.zip'],
+]);
+const INBOUND_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const INBOUND_CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
+const INBOUND_FILE_PATTERN = /^[a-f0-9]{32}\.[a-z0-9]{1,20}$/;
+const inboundDownloads = new Map<string, Promise<{ filePath: string; fileName?: string }>>();
+
+function safeInboundFileName(name: unknown): string {
+  if (typeof name !== 'string') return '';
+  return name.replace(/[\\/<>:"|?*\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, '_').replace(/\.{2,}/g, '_').trim();
+}
+
+function extensionFromMagic(buffer: Buffer): string | undefined {
+  const head = buffer.subarray(0, 12).toString('latin1');
+  if (head.startsWith('%PDF-')) return '.pdf';
+  if (head.startsWith('\x89PNG\r\n\x1a\n')) return '.png';
+  if (head.startsWith('\xff\xd8\xff')) return '.jpg';
+  if (head.startsWith('RIFF') && head.slice(8) === 'WEBP') return '.webp';
+  if (/^GIF8[79]a/.test(head)) return '.gif';
+  if (/^PK(?:\x03\x04|\x05\x06|\x07\x08)/.test(head)) return '.zip';
+  if (head.slice(4, 8) === 'ftyp') return '.mp4';
+  if (head.startsWith('OggS')) return '.ogg';
+  if (head.startsWith('ID3') || /^\xff[\xfb\xfa\xf3\xf2\xe3\xe2]/.test(head)) return '.mp3';
+}
+
+function inboundExtension(resource: InboundResource, name: string, contentType: string | undefined, buffer: Buffer) {
+  const ext = path.extname(name).toLowerCase();
+  if (/^\.[a-z0-9]{1,20}$/.test(ext)) return ext;
+  const mime = contentType?.split(';', 1)[0].trim().toLowerCase();
+  const videoType = resource.kind === 'video' && resource.videoType;
+  const fallback = videoType && /^[a-z0-9]{1,10}$/i.test(videoType)
+    ? '.' + videoType.toLowerCase() : inboundExtensions[resource.kind];
+  return mimeExtensions.get(mime ?? '') ?? extensionFromMagic(buffer) ?? fallback;
+}
+
+function inboundError(err: unknown): string {
+  // Network exceptions can contain signed URLs. Only surface known, non-sensitive diagnostics.
+  const error = err as NodeJS.ErrnoException;
+  if (error?.name === 'TimeoutError') return '下载超时';
+  if (error?.code === 'EACCES' || error?.code === 'EPERM') return '没有写入权限';
+  if (error?.code === 'ENOSPC') return '磁盘空间不足';
+  const message = error?.message ?? '';
+  if (/^(钉钉|文件超过|DingTalk \S+ (returned HTTP \d+|failed \([\w.-]+\))$)/.test(message)) return message;
+  return '下载或保存失败';
+}
+
 export class DingTalkBotClient implements BotMessenger {
   readonly channel = 'dingtalk' as const;
   readonly maxChunkChars = 6000;
@@ -97,6 +204,8 @@ export class DingTalkBotClient implements BotMessenger {
   private readonly chatMembers = new Map<string, Map<string, string>>();
   private readonly activeCards = new Map<string, { chatId: string }>();
   private readonly fetchImpl: typeof fetch;
+  private readonly inboundDir: string;
+  private lastInboundCleanup = -Infinity;
   private readonly cardContentKey: string;
   private readonly blockedPathPatterns: string[];
   private readonly groupConversationIds: Set<string>;
@@ -107,6 +216,7 @@ export class DingTalkBotClient implements BotMessenger {
     readonly botConfig: DingTalkBotAppConfig,
     options: {
       cardContentKey?: string;
+      inboundDir?: string;
       blockedPathPatterns?: string[];
       groupConversationIds?: Set<string>;
       fetchImpl?: typeof fetch;
@@ -114,6 +224,7 @@ export class DingTalkBotClient implements BotMessenger {
     } = {},
   ) {
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.inboundDir = path.resolve(options.inboundDir ?? path.join(os.tmpdir(), 'im-agy-codex-bridge', 'dingtalk-inbound'));
     this.cardContentKey = options.cardContentKey ?? 'content';
     this.blockedPathPatterns = options.blockedPathPatterns ?? [];
     this.groupConversationIds = options.groupConversationIds ?? new Set();
@@ -159,18 +270,17 @@ export class DingTalkBotClient implements BotMessenger {
           members.set(raw.senderNick, raw.senderStaffId);
         }
       }
+      const robotCode = raw.robotCode || this.botConfig.robotCode || this.botConfig.clientId;
       this.chatContexts.set(raw.conversationId, {
         conversationType: raw.conversationType,
         sessionWebhook: raw.sessionWebhook,
         sessionWebhookExpiredTime: raw.sessionWebhookExpiredTime,
         senderStaffId: raw.senderStaffId || raw.senderId,
-        robotCode: raw.robotCode || this.botConfig.robotCode || this.botConfig.clientId,
+        robotCode,
       });
 
-      const msg = normalizeDingTalkRobotMessage(raw, this.id, this.displayName);
-      if (msg) {
-        void onMessage(msg).catch((err) => console.error(`[DingTalk:${this.id}] Message handler failed:`, err));
-      }
+      void this.handleRobotMessage(raw, robotCode, onMessage)
+        .catch((err) => console.error(`[DingTalk:${this.id}] Message handler failed:`, err));
     });
     try {
       await client.connect();
@@ -184,6 +294,98 @@ export class DingTalkBotClient implements BotMessenger {
     const client = this.client;
     this.client = undefined;
     client?.disconnect();
+  }
+
+  private async handleRobotMessage(
+    raw: DingTalkRobotPayload, robotCode: string, onMessage: (msg: IncomingMessage) => Promise<void>,
+  ): Promise<void> {
+    const parsed = parseRobotMessage(raw, this.id, this.displayName);
+    if (!parsed) return;
+    const { msg, parts } = parsed;
+    const lines: string[] = [];
+    for (const part of parts) {
+      if (typeof part === 'string') {
+        if (part.trim()) lines.push(part.trim());
+        continue;
+      }
+      const label = inboundLabels[part.kind];
+      const name = safeInboundFileName(part.fileName);
+      try {
+        const saved = await this.downloadInboundResource(msg.messageId, robotCode, part);
+        const duration = part.duration && part.duration > 0 ? formatElapsedDuration(part.duration / 1000) : '';
+        const details = [name || saved.fileName, duration].filter(Boolean).join(', ');
+        lines.push(`[钉钉${label}] ${saved.filePath}${details ? ` (${details})` : ''}`);
+      } catch (err) {
+        lines.push(`[钉钉${label}下载失败: ${name || label} (${inboundError(err)})]`);
+      }
+    }
+    msg.text = lines.join('\n\n');
+    if (Date.now() - this.lastInboundCleanup >= INBOUND_CLEANUP_INTERVAL_MS) {
+      this.lastInboundCleanup = Date.now();
+      void this.cleanupExpiredInboundFiles();
+    }
+    await onMessage(msg);
+  }
+
+  private async checkInboundDir(): Promise<void> {
+    if (!(await fs.lstat(this.inboundDir)).isDirectory()) throw new Error('钉钉入站目录校验失败');
+  }
+
+  private async inboundFiles(): Promise<string[]> {
+    await this.checkInboundDir();
+    const entries = await fs.readdir(this.inboundDir, { withFileTypes: true });
+    return entries.filter((entry) => entry.isFile() && INBOUND_FILE_PATTERN.test(entry.name)).map((entry) => entry.name);
+  }
+
+  private async cleanupExpiredInboundFiles(): Promise<void> {
+    const files = await this.inboundFiles().catch(() => []);
+    const cutoff = Date.now() - INBOUND_MAX_AGE_MS;
+    for (const file of files) {
+      const filePath = path.join(this.inboundDir, file);
+      const stat = await fs.lstat(filePath).catch(() => undefined);
+      if (stat?.isFile() && stat.mtimeMs < cutoff && !inboundDownloads.has(path.join(this.inboundDir, path.parse(file).name))) {
+        await fs.rm(filePath, { force: true }).catch(() => undefined);
+      }
+    }
+  }
+
+  private downloadInboundResource(messageId: string, robotCode: string, resource: InboundResource) {
+    const stem = createHash('sha256').update(JSON.stringify([messageId, resource.kind, resource.downloadCode]))
+      .digest('hex').slice(0, 32);
+    const key = path.join(this.inboundDir, stem);
+    const pending = inboundDownloads.get(key);
+    if (pending) return pending;
+    const download = this.fetchInboundResource(stem, robotCode, resource).finally(() => inboundDownloads.delete(key));
+    inboundDownloads.set(key, download);
+    return download;
+  }
+
+  private async fetchInboundResource(stem: string, robotCode: string, resource: InboundResource) {
+    await fs.mkdir(this.inboundDir, { recursive: true, mode: 0o700 });
+    for (const file of await this.inboundFiles()) {
+      if (!file.startsWith(stem + '.')) continue;
+      const filePath = path.join(this.inboundDir, file);
+      const stat = await fs.lstat(filePath).catch(() => undefined);
+      if (stat?.isFile() && stat.size && Date.now() - stat.mtimeMs < INBOUND_MAX_AGE_MS) return { filePath };
+    }
+
+    const token = await this.tokens.getAccessToken();
+    const { buffer, contentType, fileName } = await downloadDingTalkRobotFile(
+      token, { robotCode, downloadCode: resource.downloadCode }, this.fetchImpl,
+    );
+    const name = safeInboundFileName(resource.fileName) || safeInboundFileName(fileName);
+    const extension = inboundExtension(resource, name, contentType, buffer);
+    const filePath = path.resolve(this.inboundDir, stem + extension);
+    if (path.dirname(filePath) !== this.inboundDir) throw new Error('钉钉入站文件路径校验失败');
+    await this.checkInboundDir();
+    const tmpPath = `${filePath}.tmp-${randomUUID()}`;
+    try {
+      await fs.writeFile(tmpPath, buffer, { flag: 'wx', mode: 0o600 });
+      await fs.rename(tmpPath, filePath);
+      return { filePath, fileName: name };
+    } finally {
+      await fs.rm(tmpPath, { force: true }).catch(() => undefined);
+    }
   }
 
   private getChatMeta(chatId: string): ChatMeta | undefined {

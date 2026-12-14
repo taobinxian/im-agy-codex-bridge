@@ -120,6 +120,7 @@ async function main(): Promise<void> {
     const options = {
       cardContentKey,
       blockedPathPatterns: config.blockedPathPatterns,
+      inboundDir: path.join(path.dirname(config.stateFile), 'inbound', 'dingtalk'),
       groupConversationIds: new Set<string>(),
     };
     const defaultConfig = agyConfig ?? codexConfig;

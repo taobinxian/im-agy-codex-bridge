@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { DWClient, TOPIC_ROBOT } from 'dingtalk-stream';
 import type { BotMessenger, ChannelKind, IncomingMessage } from '../channels/types.js';
 import { loadConfig, type BotId, type WeixinBotConfig } from '../config.js';
-import { DingTalkTokenCache, sendSessionWebhookMarkdown } from '../dingtalk/api.js';
+import { DingTalkTokenCache, downloadDingTalkRobotFile, sendSessionWebhookMarkdown } from '../dingtalk/api.js';
 import {
   createDingTalkAgentMessenger, DingTalkBotClient, normalizeDingTalkRobotMessage, type DingTalkRobotPayload,
 } from '../dingtalk/bot-client.js';
@@ -214,6 +214,17 @@ test('DingTalk normalizes mentioned group text, direct rich text and audio recog
   assert.equal(normalizeDingTalkRobotMessage({ ...dingGroup, conversationType: 'unknown' }, 'agy', dingBot.name), null);
 });
 
+test('DingTalk keeps attachment-only callbacks even without a transcript or caption', () => {
+  for (const msgtype of ['file', 'picture', 'video', 'audio', 'richText']) {
+    const content = msgtype === 'richText'
+      ? { richText: [{ type: 'picture', pictureDownloadCode: 'code' }] }
+      : { downloadCode: 'code', recognition: '' };
+    const msg = normalizeDingTalkRobotMessage({ ...dingDm, msgtype, content }, 'agy', dingBot.name);
+    assert.equal(msg?.messageType, msgtype);
+    assert.equal(msg.text, '');
+  }
+});
+
 test('DingTalk prefers the trimmed sender corpId and falls back to the trimmed chatbot corpId', () => {
   const chatbot = { ...dingGroup, chatbotCorpId: ' ding-bot ' };
   const sender = { ...chatbot, senderCorpId: ' ding-sender ' };
@@ -267,6 +278,7 @@ test('DingTalk exposes only human staff IDs in group mentions and bot prompts', 
 interface HttpCall {
   url: URL;
   method?: string;
+  redirect?: RequestRedirect;
   headers: Headers;
   body: unknown;
   signal?: AbortSignal | null;
@@ -278,6 +290,7 @@ function mockFetch(handler: (call: HttpCall) => Response | Promise<Response>) {
     const call = {
       url: new URL(String(input)),
       method: init?.method,
+      redirect: init?.redirect,
       headers: new Headers(init?.headers),
       body: typeof init?.body === 'string' ? JSON.parse(init.body) as unknown : init?.body,
       signal: init?.signal,
@@ -306,6 +319,57 @@ test('DingTalk uses accessToken with camelCase fields, coalesces refreshes and r
   now.mock.mockImplementation(() => 10_000 + (7200 - 300) * 1000);
   await cache.getAccessToken();
   assert.equal(calls.length, 3);
+});
+
+const downloadOpts = { robotCode: 'robot', downloadCode: 'code' };
+
+test('DingTalk retries transient media failures without forwarding credentials to the download host', async () => {
+  const { calls, fetchImpl } = mockFetch(() => {
+    if (calls.length === 1) return json({ downloadUrl: 'https://cdn.example/file?signature=secret' });
+    if (calls.length === 2) return new Response(null, { status: 503 });
+    return new Response('pdf', { headers: {
+      'Content-Type': 'application/pdf',
+      'Content-Disposition': "attachment; filename=fallback.pdf; filename*=UTF-8''%E6%89%8B%E5%86%8C.pdf",
+    } });
+  });
+  const result = await downloadDingTalkRobotFile('token', downloadOpts, fetchImpl);
+  assert.deepEqual(result, { buffer: Buffer.from('pdf'), contentType: 'application/pdf', fileName: '手册.pdf' });
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0].url.href, 'https://api.dingtalk.com/v1.0/robot/messageFiles/download');
+  assert.equal(calls[0].method, 'POST');
+  assert.deepEqual(calls[0].body, downloadOpts);
+  assert.equal(calls[0].headers.get('x-acs-dingtalk-access-token'), 'token');
+  for (const call of calls.slice(1)) {
+    assert.equal(call.url.href, 'https://cdn.example/file?signature=secret');
+    assert.equal(call.headers.has('x-acs-dingtalk-access-token'), false);
+    assert.equal(call.redirect, 'error');
+    assert.ok(call.signal);
+  }
+});
+
+test('DingTalk rejects unsafe download URLs before a second request', async () => {
+  for (const downloadUrl of ['http://cdn.example/file', 'file:///etc/passwd', 'https://user:pass@cdn.example', 'https://', 'invalid', undefined]) {
+    const { calls, fetchImpl } = mockFetch(() => json({ downloadUrl }));
+    await assert.rejects(downloadDingTalkRobotFile('token', downloadOpts, fetchImpl), /downloadUrl|HTTPS/);
+    assert.equal(calls.length, 1);
+  }
+});
+
+test('DingTalk cancels oversized streams even if the server omits Content-Length', async () => {
+  let cancelled = false;
+  const chunk = new Uint8Array(1024 * 1024);
+  let reads = 0;
+  const { fetchImpl } = mockFetch(({ url }) => url.hostname === 'cdn.example'
+    ? new Response(new ReadableStream({
+      pull(controller) {
+        if (++reads > 52) controller.close();
+        else controller.enqueue(chunk);
+      },
+      cancel() { cancelled = true; },
+    }))
+    : json({ downloadUrl: 'https://cdn.example/file' }));
+  await assert.rejects(downloadDingTalkRobotFile('token', downloadOpts, fetchImpl), /50\s*MB/);
+  assert.equal(cancelled, true);
 });
 
 function fakeDingStream(t: TestContext) {
@@ -358,6 +422,150 @@ test('DingTalk acknowledges Stream callbacks before dispatch and uses only fresh
   assert.deepEqual((calls[4].body as { userIds: string[] }).userIds, ['union-id']);
   client.stop();
   assert.equal(stream.orders.at(-1), 'disconnect');
+});
+
+async function inboundDingStream(t: TestContext, download: (code: string) => Response | Promise<Response>) {
+  const inboundDir = path.join(tempDir(t), 'inbound');
+  const stream = fakeDingStream(t);
+  const messages: IncomingMessage[] = [];
+  const { calls, fetchImpl } = mockFetch(({ url, body }) => {
+    if (url.pathname.endsWith('/accessToken')) return dingToken();
+    if (url.hostname === 'cdn.example') return download(url.pathname.slice(1));
+    const { downloadCode } = body as typeof downloadOpts;
+    if (downloadCode === 'denied') return new Response(null, { status: 403 });
+    return json({ downloadUrl: 'https://cdn.example/' + downloadCode });
+  });
+  const client = new DingTalkBotClient(dingBot, { ...stream, inboundDir, fetchImpl });
+  t.after(() => client.stop());
+  await client.start(async (msg) => { messages.push(msg); });
+  async function receive(msgtype: string, content: DingTalkRobotPayload['content']) {
+    const index = messages.length;
+    stream.emit({ ...dingDm, msgtype, content });
+    await eventually(() => messages.length > index);
+    return messages[index].text;
+  }
+  return { ...stream, messages, inboundDir, calls, receive };
+}
+
+test('DingTalk ACKs before waiting for a PDF and shares one atomic download across duplicate callbacks', async (t) => {
+  let finish!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => { finish = resolve; });
+  const stream = await inboundDingStream(t, () => pending);
+  const content = { fileName: '产品手册.pdf', downloadCode: 'manual', fileId: 'file', spaceId: 'space' };
+  const payload = { ...dingGroup, msgtype: 'file', content };
+  stream.emit(payload);
+  stream.emit(payload);
+  assert.deepEqual(stream.orders, ['connect', 'ack', 'ack']);
+  await eventually(() => stream.calls.length >= 3);
+  assert.equal(stream.messages.length, 0);
+  assert.deepEqual(stream.calls[1].body, { robotCode: 'agy-robot', downloadCode: 'manual' });
+  finish(new Response('manual', { headers: { 'Content-Type': 'image/png' } }));
+  await eventually(() => stream.messages.length === 2);
+  assert.equal(stream.calls.length, 3);
+  const files = fs.readdirSync(stream.inboundDir);
+  assert.equal(files.length, 1);
+  const saved = path.join(stream.inboundDir, files[0]);
+  assert.equal(path.extname(saved), '.pdf');
+  assert.equal(fs.readFileSync(saved, 'utf8'), 'manual');
+  assert.equal(fs.statSync(stream.inboundDir).mode & 0o777, 0o700);
+  for (const msg of stream.messages) assert.equal(msg.text, '[钉钉文件] ' + saved + ' (产品手册.pdf)');
+  assert.equal(await stream.receive('file', content), stream.messages[0].text);
+  assert.equal(stream.calls.length, 3);
+});
+
+test('DingTalk keeps pictures in rich text order, including repeated nodes, and infers their extensions', async (t) => {
+  const png = Buffer.from('89504e470d0a1a0a', 'hex');
+  const { receive, inboundDir } = await inboundDingStream(t, (code) => code === 'a'
+    ? new Response(png) : new Response('photo', { headers: { 'Content-Type': 'image/jpeg; charset=binary' } }));
+  const first = await receive('picture', { pictureDownloadCode: 'a' });
+  const second = await receive('picture', { downloadCode: 'b' });
+  const saved = (line: string) => line.slice('[钉钉图片] '.length);
+  assert.match(first, /^\[钉钉图片\] .+\.png$/);
+  assert.match(second, /^\[钉钉图片\] .+\.jpg$/);
+  assert.equal(path.dirname(saved(first)), inboundDir);
+  assert.deepEqual(fs.readFileSync(saved(first)), png);
+  assert.equal(fs.readFileSync(saved(second), 'utf8'), 'photo');
+  const mixed = await receive('richText', { richText: [
+    { text: '@Agy (Test) 比较' }, { type: 'picture', downloadCode: 'a' }, { text: '和' },
+    { pictureDownloadCode: 'b' }, { text: '再看' }, { downloadCode: 'a' },
+  ] });
+  assert.equal(mixed, ['比较', first, '和', second, '再看', first].join('\n\n'));
+});
+
+test('DingTalk delivers voice with or without recognition and video with media metadata', async (t) => {
+  const { receive, inboundDir } = await inboundDingStream(t, (code) =>
+    new Response(code === 'video' ? '0000ftypisom' : 'OggS'));
+  for (const recognition of ['听写内容', '']) {
+    const audio = await receive('audio', { downloadCode: 'voice', recognition, duration: 3000 });
+    const [file] = fs.readdirSync(inboundDir);
+    assert.equal(path.extname(file), '.ogg');
+    assert.equal(audio, [recognition, '[钉钉语音] ' + path.join(inboundDir, file) + ' (3秒)'].filter(Boolean).join('\n\n'));
+  }
+  const video = await receive('video', { downloadCode: 'video', videoType: 'mp4', duration: 6000 });
+  const saved = video.match(/^\[钉钉视频\] (.+\.mp4) \(6秒\)$/)?.[1];
+  assert.ok(saved);
+  assert.equal(fs.readFileSync(saved, 'utf8'), '0000ftypisom');
+});
+
+test('DingTalk reports denied and oversized attachments without dropping the message or exposing codes', async (t) => {
+  let cancelled = false;
+  const { receive, inboundDir } = await inboundDingStream(t, () => new Response(
+    new ReadableStream({ cancel() { cancelled = true; } }), { headers: { 'Content-Length': '52428801' } },
+  ));
+  const denied = await receive('file', { downloadCode: 'denied', fileName: '文件.pdf' });
+  assert.match(denied, /^\[钉钉文件下载失败: 文件.pdf \(.*403.*\)\]$/);
+  const large = await receive('file', { downloadCode: 'private-code', fileName: '大文件.zip' });
+  assert.match(large, /^\[钉钉文件下载失败: 大文件.zip \(.*50\s*MB.*\)\]$/);
+  assert.equal(cancelled, true);
+  const mixed = await receive('richText', { richText: [{ text: '保留正文' }, { downloadCode: 'denied' }] });
+  assert.match(mixed, /^保留正文\n\n\[钉钉图片下载失败: /);
+  assert.doesNotMatch(mixed, /denied/);
+  assert.deepEqual(fs.readdirSync(inboundDir), []);
+});
+
+test('DingTalk confines untrusted filenames to the inbound directory and expires old downloads', async (t) => {
+  const { receive, inboundDir } = await inboundDingStream(t, () => new Response('manual', {
+    headers: { 'Content-Disposition': 'attachment; filename="report.pdf"' },
+  }));
+  fs.mkdirSync(inboundDir);
+  const stale = path.join(inboundDir, 'a'.repeat(32) + '.pdf');
+  fs.writeFileSync(stale, 'old');
+  fs.utimesSync(stale, 1, 1);
+  const text = await receive('file', { downloadCode: 'bad', fileName: '../../etc\\passwd\n.pdf' });
+  const [_, saved, name] = text.match(/^\[钉钉文件\] (.+) \((.+)\)$/) ?? [];
+  assert.equal(path.dirname(saved), inboundDir);
+  assert.equal(path.extname(saved), '.pdf');
+  assert.equal(fs.readFileSync(saved, 'utf8'), 'manual');
+  assert.doesNotMatch(name, /\.\.|[\\/\n]/);
+  await eventually(() => !fs.existsSync(stale));
+  assert.match(await receive('file', { downloadCode: 'header' }), /^\[钉钉文件\] .+\.pdf \(report.pdf\)$/);
+});
+
+test('DingTalk refuses to save or clean up through an inbound directory symlink', async (t) => {
+  const { receive, inboundDir, calls } = await inboundDingStream(t, () => new Response('private'));
+  const outside = tempDir(t);
+  const existing = path.join(outside, 'b'.repeat(32) + '.pdf');
+  fs.writeFileSync(existing, 'preserve');
+  fs.utimesSync(existing, 1, 1);
+  fs.symlinkSync(outside, inboundDir, 'dir');
+  const text = await receive('file', { downloadCode: 'manual', fileName: 'manual.pdf' });
+  assert.match(text, /^\[钉钉文件下载失败: manual.pdf /);
+  assert.deepEqual(fs.readdirSync(outside), [path.basename(existing)]);
+  assert.equal(calls.length, 0);
+});
+
+test('DingTalk infers unnamed file extensions from signatures before using the default', async (t) => {
+  const samples = new Map([
+    ['pdf', '%PDF-1.7'], ['jpg', '\xff\xd8\xff'], ['webp', 'RIFF1234WEBP'], ['gif', 'GIF89a'],
+    ['zip', 'PK\x03\x04'], ['mp4', '0000ftypisom'], ['mp3', 'ID3'], ['bin', 'unknown'],
+  ]);
+  const { receive } = await inboundDingStream(t, (code) => new Response(Buffer.from(samples.get(code)!, 'latin1')));
+  for (const [ext, sample] of samples) {
+    const text = await receive('file', { downloadCode: ext });
+    const saved = text.slice('[钉钉文件] '.length);
+    assert.equal(path.extname(saved), '.' + ext);
+    assert.equal(fs.readFileSync(saved, 'latin1'), sample);
+  }
 });
 
 function assertDingTalkCardStream(
