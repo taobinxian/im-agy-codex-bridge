@@ -347,10 +347,79 @@ test('DingTalk retries transient media failures without forwarding credentials t
   }
 });
 
-test('DingTalk rejects unsafe download URLs before a second request', async () => {
-  for (const downloadUrl of ['http://cdn.example/file', 'file:///etc/passwd', 'https://user:pass@cdn.example', 'https://', 'invalid', undefined]) {
+test('DingTalk passes signed CDN URLs verbatim for both download response shapes', async () => {
+  for (const [origin, code, nested] of [
+    ['https://cdn.example:443', 'OK', true],
+    ['http://down.dingtalk.com', '0', false],
+    ['http://bucket.oss-cn-hangzhou.aliyuncs.com', 'ok', true],
+    ['http://dingtalk.io', 0, false],
+    ['http://img.dingtalkapps.com', '', false],
+    ['http://img.alicdn.com', undefined, false],
+    ['http://img.taobaocdn.com', undefined, false],
+  ] as const) {
+    const downloadUrl = origin + "/file?name=a'b&Signature=a%2fb+c%3D";
+    const payload = nested ? { result: { downloadUrl } } : { downloadUrl };
+    const inputs: unknown[] = [];
+    const result = await downloadDingTalkRobotFile('token', downloadOpts, async (input) => {
+      inputs.push(input);
+      return inputs.length === 1 ? json({ code, message: 'success', ...payload }) : new Response('pdf');
+    });
+    assert.equal(inputs[1], downloadUrl);
+    assert.equal(result.buffer.toString(), 'pdf');
+  }
+});
+
+test('DingTalk rejects unsafe download URLs before a second request and logs only protocol and host', async (t) => {
+  const warn = t.mock.method(console, 'warn', () => undefined);
+  for (const downloadUrl of [
+    'file:///etc/passwd', 'ftp://down.dingtalk.com/file', 'data:text/plain,secret', 'https://', 'invalid',
+    'http://example.com/file', 'http://evildingtalk.com/file', 'http://dingtalk.com.example/file',
+    'https://localhost./file', 'https://printer.local/file', 'https://127.0.0.1/file', 'https://0x7f000001/file',
+    'https://10.0.0.1/file', 'https://172.31.255.255/file', 'https://192.168.1.1/file',
+    'https://169.254.169.254/file', 'https://0.0.0.0/file', 'https://[::1]/file', 'https://[::ffff:127.0.0.1]/file',
+    'https://[fd00::1]/file', 'https://[febf::1]/file', 'https://user:pass@down.dingtalk.com/private?Signature=secret',
+  ]) {
+    warn.mock.resetCalls();
     const { calls, fetchImpl } = mockFetch(() => json({ downloadUrl }));
-    await assert.rejects(downloadDingTalkRobotFile('token', downloadOpts, fetchImpl), /downloadUrl|HTTPS/);
+    await assert.rejects(downloadDingTalkRobotFile('token', downloadOpts, fetchImpl), (err: Error) => {
+      assert.match(err.message, /钉钉返回的下载链接不受信任/);
+      assert.equal(warn.mock.callCount(), 1);
+      const diagnostic = JSON.stringify(warn.mock.calls[0].arguments);
+      assert.doesNotMatch(err.message + diagnostic, /user:pass|private|Signature|secret|passwd|\/file/);
+      if (downloadUrl.includes('user:pass')) {
+        assert.match(err.message, /https:\/\/down\.dingtalk\.com/);
+        assert.match(diagnostic, /https:\/\/down\.dingtalk\.com/);
+      }
+      return true;
+    });
+    assert.equal(calls.length, 1);
+  }
+});
+
+test('DingTalk reports missing download URLs with safe API errors and warns with top-level keys only', async (t) => {
+  const warn = t.mock.method(console, 'warn', () => undefined);
+  const token = 'robot-secret+/=';
+  const message = `下载码已过期 ${token} ${encodeURIComponent(token)} https://cdn.example/private?Signature=hidden`;
+  for (const [body, expected, status = 200] of [
+    [{ code: 'InvalidDownloadCode', message }, /InvalidDownloadCode.*下载码已过期/],
+    [{ code: 'Forbidden', message }, /HTTP 403.*Forbidden.*下载码已过期/, 403],
+    [{ success: false, code: 403, message }, /403.*下载码已过期/],
+    [{ message }, /下载码已过期/],
+    [{ code: 'Forbidden' }, /Forbidden/],
+    [{ result: { debug: 'hidden' }, requestId: 'hidden' }, /keys: result, requestId/],
+  ] as const) {
+    warn.mock.resetCalls();
+    const { calls, fetchImpl } = mockFetch(() => Response.json(body, { status }));
+    await assert.rejects(downloadDingTalkRobotFile(token, downloadOpts, fetchImpl), (err: Error) => {
+      assert.match(err.message, /钉钉未返回 downloadUrl/);
+      assert.match(err.message, expected);
+      assert.equal(warn.mock.callCount(), 1);
+      const diagnostic = JSON.stringify(warn.mock.calls[0].arguments);
+      assert.match(diagnostic, new RegExp(Object.keys(body)[0]));
+      assert.doesNotMatch(diagnostic, /InvalidDownloadCode|下载码已过期|Forbidden/);
+      assert.doesNotMatch(err.message + diagnostic, /robot-secret|cdn\.example|Signature|hidden/);
+      return true;
+    });
     assert.equal(calls.length, 1);
   }
 });

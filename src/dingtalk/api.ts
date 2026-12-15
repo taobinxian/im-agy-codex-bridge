@@ -1,13 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
+import { BlockList, isIP } from 'node:net';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const API_BASE = 'https://api.dingtalk.com';
+const DOWNLOAD_OPERATION = 'messageFiles/download';
 
 class DingTalkHttpError extends Error {
-  constructor(operation: string, readonly status: number) {
-    super(`DingTalk ${operation} returned HTTP ${status}`);
+  constructor(operation: string, readonly status: number, message?: string) {
+    super(message ?? `DingTalk ${operation} returned HTTP ${status}`);
   }
 }
 
@@ -31,7 +33,8 @@ export async function withDingTalkRetry<T>(run: () => Promise<T>): Promise<T> {
 
 interface DingTalkResult {
   errcode?: number;
-  code?: string;
+  code?: string | number;
+  message?: string;
   success?: boolean;
 }
 
@@ -40,18 +43,25 @@ async function request<T extends DingTalkResult>(
 ): Promise<T> {
   return withDingTalkRetry(async () => {
     const response = await fetchImpl(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
-    if (!response.ok) {
+    const isDownload = operation === DOWNLOAD_OPERATION;
+    if (!response.ok && !isDownload) {
       await response.body?.cancel();
       throw new DingTalkHttpError(operation, response.status);
     }
     const raw = await response.text();
     let data: T;
     try {
-      data = raw.trim() ? JSON.parse(raw) as T : {} as T;
+      data = (JSON.parse(raw.trim() || '{}') ?? {}) as T;
     } catch {
+      if (!response.ok) throw new DingTalkHttpError(operation, response.status);
       throw new Error(`DingTalk ${operation} returned invalid JSON`);
     }
-    if (data.errcode || data.success === false) {
+    if (isDownload && !response.ok) {
+      const token = new Headers(init.headers).get('x-acs-dingtalk-access-token');
+      throw downloadError(data, token, response.status);
+    }
+    // The download caller handles business errors alongside missing URLs.
+    if (!isDownload && (data.errcode || data.success === false)) {
       throw new Error(`DingTalk ${operation} failed (${data.errcode ?? data.code ?? 'unknown error'})`);
     }
     return data;
@@ -144,6 +154,71 @@ export function sendOtoRobotMessage(
 }
 
 const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024;
+const HTTP_DOWNLOAD_DOMAINS = [
+  'dingtalk.com', 'dingtalk.io', 'dingtalkapps.com', 'aliyuncs.com', 'alicdn.com', 'taobaocdn.com',
+];
+const localAddresses = new BlockList();
+for (const [network, prefix] of [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
+  ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.168.0.0', 16],
+] as const) localAddresses.addSubnet(network, prefix);
+localAddresses.addAddress('::', 'ipv6');
+localAddresses.addAddress('::1', 'ipv6');
+localAddresses.addSubnet('fc00::', 7, 'ipv6');
+localAddresses.addSubnet('fe80::', 10, 'ipv6');
+
+function trustedDownloadUrl(url: URL): boolean {
+  if (url.username || url.password || !url.hostname) return false;
+  const host = url.hostname.replace(/\.$/, '');
+  if (url.protocol === 'http:') {
+    return HTTP_DOWNLOAD_DOMAINS.some((domain) => host === domain || host.endsWith('.' + domain));
+  }
+  if (url.protocol !== 'https:' || /(^|\.)(localhost|local)$/.test(host)) return false;
+  // URL normalizes abbreviated IPv4 and brackets IPv6, including IPv4-mapped addresses.
+  if (host.startsWith('[')) return !localAddresses.check(host.slice(1, -1), 'ipv6');
+  return !isIP(host) || !localAddresses.check(host);
+}
+
+interface DownloadResult extends DingTalkResult {
+  downloadUrl?: string;
+  result?: { downloadUrl?: string };
+}
+
+function downloadErrorCode(data: DingTalkResult) {
+  const code = String(data.code ?? '').trim();
+  return data.errcode || (['', '0', 'ok', 'OK'].includes(code) ? '' : code);
+}
+
+function downloadError(data: DownloadResult, accessToken: string | null, status?: number): Error {
+  const reason = data.downloadUrl || data.result?.downloadUrl ? '钉钉获取下载链接失败' : '钉钉未返回 downloadUrl';
+  const keys = Object.keys(data).filter((key) => /^[\w.-]+$/.test(key) && !(accessToken && key.includes(accessToken)));
+  const summary = 'keys: ' + (keys.join(', ').slice(0, 200) || '[]');
+  console.warn(`${reason} (${summary})`);
+  let detail = [downloadErrorCode(data), data.message].filter(Boolean).join(' ');
+  if (accessToken) {
+    detail = detail.replaceAll(accessToken, '[redacted]').replaceAll(encodeURIComponent(accessToken), '[redacted]');
+  }
+  detail = detail.replace(/\b[a-z][\w+.-]*:\/\/\S+|\?\S+|(?:access[_-]?token|signature)\s*[:=]\s*\S+/gi, '[redacted]')
+    .replace(/\s+/g, ' ').trim().slice(0, 200);
+  if (status) return new DingTalkHttpError(DOWNLOAD_OPERATION, status, `${reason} (HTTP ${status}, ${detail || summary})`);
+  return new Error(`${reason} (${detail || summary})`);
+}
+
+function checkedDownloadUrl(data: DownloadResult, accessToken: string): string {
+  const downloadUrl = data.downloadUrl || data.result?.downloadUrl;
+  if (typeof downloadUrl !== 'string' || !downloadUrl.trim() || downloadErrorCode(data) || data.success === false) {
+    throw downloadError(data, accessToken);
+  }
+  const url = URL.canParse(downloadUrl) ? new URL(downloadUrl) : undefined;
+  if (!url || !/^https?:\/\//i.test(downloadUrl) || !trustedDownloadUrl(url)) {
+    const origin = url && !(accessToken && url.hostname.includes(accessToken.toLowerCase()))
+      ? `${url.protocol}//${url.hostname}` : 'URL 格式无效';
+    const reason = `钉钉返回的下载链接不受信任 (${origin})`;
+    console.warn(reason);
+    throw new Error(reason);
+  }
+  return downloadUrl;
+}
 
 function dispositionFileName(header: string | null): string | undefined {
   if (!header) return;
@@ -191,18 +266,14 @@ async function readDownload(response: Response): Promise<Buffer> {
 export async function downloadDingTalkRobotFile(
   accessToken: string, opts: { downloadCode: string; robotCode: string }, fetchImpl = fetch,
 ): Promise<{ buffer: Buffer; contentType?: string; fileName?: string }> {
-  const { downloadUrl } = await jsonRequest<DingTalkResult & { downloadUrl?: string }>(
-    fetchImpl, API_BASE + '/v1.0/robot/messageFiles/download', 'messageFiles/download', opts, accessToken,
+  const data = await jsonRequest<DownloadResult>(
+    fetchImpl, API_BASE + '/v1.0/robot/' + DOWNLOAD_OPERATION, DOWNLOAD_OPERATION, opts, accessToken,
   );
-  if (typeof downloadUrl !== 'string' || !/^https:\/\//i.test(downloadUrl) || !URL.canParse(downloadUrl)) {
-    throw new Error('钉钉未返回有效的 HTTPS downloadUrl');
-  }
-  const url = new URL(downloadUrl);
-  if (url.username || url.password) throw new Error('钉钉 downloadUrl 含有凭据');
+  const downloadUrl = checkedDownloadUrl(data, accessToken);
 
   return withDingTalkRetry(async () => {
     // The signed URL is sufficient. Never forward the robot token or follow an unchecked redirect.
-    const response = await fetchImpl(url.href, { signal: AbortSignal.timeout(60_000), redirect: 'error' });
+    const response = await fetchImpl(downloadUrl, { signal: AbortSignal.timeout(60_000), redirect: 'error' });
     if (!response.ok) {
       await response.body?.cancel();
       throw new DingTalkHttpError('file download', response.status);
