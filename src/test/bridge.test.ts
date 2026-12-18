@@ -648,6 +648,7 @@ async function waitForDispatch(check: () => boolean): Promise<void> {
 
 function setupDispatch(t: TestContext, options: {
   maxConcurrentRuns?: number;
+  staleControlMaxAgeMs?: number;
   dingTalk?: boolean;
   botId?: BotId;
   freshFinal?: boolean;
@@ -680,6 +681,7 @@ function setupDispatch(t: TestContext, options: {
   const orchestrator = new Orchestrator({
     config, stateStore, agyBot, codexBot,
     maxConcurrentRuns: options.maxConcurrentRuns,
+    staleControlMaxAgeMs: options.staleControlMaxAgeMs,
     progressPatchIntervalMs: 1,
     finalNewMessageAfterSec: options.freshFinal ? 1 : 0,
     agyRunner: {
@@ -817,6 +819,48 @@ test('Orchestrator /status summarizes both runs and /stop aborts both within the
   assert.equal(other.signal?.aborted, false);
   await waitForDispatch(() => completed.length === 2);
   await finish(2, 'other');
+});
+
+test('Orchestrator ignores stale /stop but interrupts at exactly the two-minute limit', async (t) => {
+  const { start, send, bot, completed } = setupDispatch(t);
+  const run = await start('task', '主任务');
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const warn = t.mock.method(console, 'warn', () => {});
+  const log = t.mock.method(console, 'log', () => {});
+  await send('old', '/stop', { createdAtMs: now - 120_001 });
+  assert.equal(run.signal?.aborted, false);
+  assert.equal(bot.sent.some((m) => m.replyTo === 'old'), false);
+  assert.match(warn.mock.calls[0].arguments[0], /Ignored stale \/stop messageId=old ageMs=120001 chat=room/);
+
+  await send('fresh', '/stop', { createdAtMs: now - 120_000 });
+  assert.equal(run.signal?.aborted, true);
+  const line = log.mock.calls.find((c) => c.arguments[0].includes('messageId=fresh'))!.arguments[0];
+  assert.match(line, /\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z/);
+  assert.ok(line.includes(`/stop messageId=fresh chatId=room createdAtMs=${now - 120_000} stoppedCount=1`));
+  await waitForDispatch(() => completed.includes('task'));
+});
+
+test('Orchestrator ignores stale /reset at the configured limit without clearing the session', async (t) => {
+  const { send, stateStore, bot } = setupDispatch(t, { staleControlMaxAgeMs: 5000 });
+  const warn = t.mock.method(console, 'warn', () => {});
+  await send('old', '/reset', { createdAtMs: Date.now() - 5001 });
+  assert.equal(stateStore.getSession('room').agyConversationId, 'primary');
+  assert.equal(bot.sent.length, 0);
+  assert.match(warn.mock.calls[0].arguments[0], /Ignored stale \/reset messageId=old/);
+});
+
+test('Orchestrator deduplicates /stop across bots for 24 hours even without a creation time', async (t) => {
+  const { start, send, bot, finish } = setupDispatch(t);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  await send('retry', '/stop');
+  now += 24 * 60 * 60 * 1000 - 1;
+  const run = await start('later', '新任务');
+  await send('retry', '/stop', { botId: 'codex' });
+  assert.equal(run.signal?.aborted, false);
+  assert.equal(bot.sent.filter((m) => m.replyTo === 'retry').length, 1);
+  await finish(0, 'later');
 });
 
 test('DingTalk parallel worker progress appends strictly to its own initial header', async (t) => {
@@ -1259,6 +1303,7 @@ test('normalizeTelegramUpdate handles DM, group @mention, reply-to-bot, forum th
       update_id: 2,
       message: {
         message_id: 11,
+        date: 1_700_000_000,
         chat: { id: 999, type: 'private' },
         from: { id: 999, is_bot: false, username: 'alice' },
         text: 'hello',
@@ -1271,6 +1316,7 @@ test('normalizeTelegramUpdate handles DM, group @mention, reply-to-bot, forum th
   assert.equal(dm.chatType, 'p2p');
   assert.equal(dm.mentionedSelf, true);
   assert.equal(dm.messageId, '999:11');
+  assert.equal(dm.createdAtMs, 1_700_000_000_000);
   assert.equal(dm.senderDisplayName, '@alice');
 
   const groupMention = normalizeTelegramUpdate(

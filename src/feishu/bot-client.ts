@@ -8,6 +8,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import * as lark from '@larksuiteoapi/node-sdk';
+import { messageCreationTime } from '../channels/message-time.js';
 import type {
   BotMessenger,
   IncomingMention,
@@ -20,6 +21,7 @@ import type { BotAppConfig, BotId, FeishuDomain } from '../config.js';
 import {
   chunkMessage,
   formatFeishuCardAtMentions,
+  parseSlashCommand,
   validateSendableFilePath,
   type AtReplacement,
 } from '../mentions.js';
@@ -49,6 +51,7 @@ interface RawReceiveEvent {
   };
   message?: {
     message_id?: string;
+    create_time?: string | number;
     root_id?: string;
     parent_id?: string;
     thread_id?: string;
@@ -794,8 +797,11 @@ export class BotClient implements BotMessenger {
   ): Promise<void> {
     const normalized = this.normalizeEvent(data);
     if (!normalized) return;
+    const command = parseSlashCommand(normalized.text);
     console.log(
-      `[Inbound:${normalized.botId}] chat=${normalized.chatId} (${normalized.chatType}) senderType=${normalized.senderType} unionId=${normalized.senderUnionId ?? '-'} openId=${normalized.senderOpenId ?? '-'} mentionedSelf=${normalized.mentionedSelf}`,
+      `${new Date().toISOString()} [Inbound:${normalized.botId}] messageId=${normalized.messageId} createTime=${normalized.createdAtMs ?? '-'}` +
+      ` type=${normalized.messageType} length=${normalized.text.length}${command ? ` cmd=/${command.kind}` : ''}` +
+      ` chat=${normalized.chatId} (${normalized.chatType}) senderType=${normalized.senderType} unionId=${normalized.senderUnionId ?? '-'} openId=${normalized.senderOpenId ?? '-'} mentionedSelf=${normalized.mentionedSelf}`,
     );
     const resources = extractFeishuResources(normalized.messageType, data.message?.content ?? '');
     if (
@@ -866,6 +872,7 @@ export class BotClient implements BotMessenger {
     return {
       botId: this.id,
       messageId: msg.message_id,
+      ...messageCreationTime(msg.create_time),
       chatId: msg.chat_id,
       chatType,
       rootId: msg.root_id || undefined,
