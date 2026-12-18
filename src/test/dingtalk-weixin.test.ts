@@ -202,9 +202,10 @@ test('DingTalk normalizes mentioned group text, direct rich text and audio recog
     mentionedSelf: true, mentions: [],
   });
   const rich = normalizeDingTalkRobotMessage({
-    ...dingDm, msgtype: 'richText', content: { richText: [{ text: 'first ' }, { type: 'picture' }, { text: 'second' }] },
+    ...dingDm, createAt: 1700000000123, msgtype: 'richText', content: { richText: [{ text: 'first ' }, { type: 'picture' }, { text: 'second' }] },
   }, 'codex', 'Codex');
   assert.equal(rich?.chatType, 'p2p');
+  assert.equal(rich?.createdAtMs, 1700000000123);
   assert.equal(rich?.senderOpenId, 'union-id');
   assert.equal(rich?.mentionedSelf, true);
   assert.equal(rich?.text, 'first second');
@@ -647,6 +648,7 @@ test('WeChat accepts user text and transcribed voice with quotes, and ignores bo
     item_list: [{ type: 3, voice_item: { text: 'voice text' }, ref_msg: { title: 'quoted text' } }],
   }, 'codex');
   assert.equal(quotedVoice?.messageId, 'user@im.wechat:42');
+  assert.equal(quotedVoice?.createdAtMs, 42);
   assert.equal(quotedVoice?.text, 'voice text\n[引用] quoted text');
   assert.equal(normalizeWeixinMessage({ ...wxInbound, message_id: undefined, msg_id: 123 }, 'agy')?.messageId, '123');
 });

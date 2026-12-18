@@ -75,6 +75,33 @@ async function connect(
   };
 }
 
+test('Feishu normalizes create_time and logs only metadata and recognized command names', async (t) => {
+  const bot = new BotClient(botConfig(), 'feishu', { inboundDir: tempDir(t) });
+  const { receive } = await connect(t, bot);
+  const log = t.mock.method(console, 'log', () => {});
+  for (const [id, text, time, expected] of [
+    ['ms', '/cwd private-path', '1700000000123', 1700000000123],
+    ['sec', '/stop', '1700000000', 1700000000000],
+    ['invalid', '/private-command', 'invalid', undefined],
+    ['missing', 'private-message', undefined, undefined],
+  ] as const) {
+    const data = event(id, 'text', { text });
+    Object.assign(data.message, { create_time: time });
+    assert.equal((await receive(data)).createdAtMs, expected);
+    const line = log.mock.calls.at(-1)!.arguments[0];
+    assert.match(line, /\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z/);
+    assert.ok(line.includes(`[Inbound:agy] messageId=${id}`));
+    assert.ok(line.includes(`type=text length=${text.length}`));
+    assert.doesNotMatch(line, /private/);
+    if (expected) {
+      assert.ok(line.includes(`createTime=${expected}`));
+      assert.ok(line.includes(`cmd=${text.split(' ')[0]}`));
+    } else {
+      assert.doesNotMatch(line, /cmd=/);
+    }
+  }
+});
+
 test('extractFeishuResources supports standalone messages and deduplicates post media across layouts', () => {
   assert.deepEqual(extractFeishuResources('image', '{"image_key":"img_1"}'), [
     { kind: 'image', resourceType: 'image', fileKey: 'img_1' },

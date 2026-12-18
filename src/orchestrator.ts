@@ -52,6 +52,7 @@ export interface OrchestratorDeps {
   codexRunner?: CodexRunnerLike;
   listProjects?: () => Promise<string[]>;
   dedupTtlMs?: number;
+  staleControlMaxAgeMs?: number;
   maxConcurrentRuns?: number;
   progressPatchIntervalMs?: number;
   maxProgressPatches?: number;
@@ -140,6 +141,7 @@ interface BotTurnParams {
 }
 
 const DEFAULT_DEDUP_TTL_MS = 10 * 60 * 1000;
+const SLASH_DEDUP_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_PROGRESS_PATCH_INTERVAL_MS = 5000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000;
 const MAX_STREAM_PREVIEW_CHARS = 6000;
@@ -156,6 +158,7 @@ export class Orchestrator {
   private readonly codexRunner: CodexRunnerLike;
   private readonly listProjects: () => Promise<string[]>;
   private readonly dedupTtlMs: number;
+  private readonly staleControlMaxAgeMs: number;
   private readonly maxConcurrentRuns: number;
   private readonly progressPatchIntervalMs: number;
   private readonly progressStyle: ProgressStyle;
@@ -189,6 +192,7 @@ export class Orchestrator {
     this.codexRunner = deps.codexRunner ?? new CodexRunner(deps.config);
     this.listProjects = deps.listProjects ?? listCodexProjectRoots;
     this.dedupTtlMs = deps.dedupTtlMs ?? DEFAULT_DEDUP_TTL_MS;
+    this.staleControlMaxAgeMs = deps.staleControlMaxAgeMs ?? 120_000;
     this.maxConcurrentRuns = deps.maxConcurrentRuns ?? deps.config.maxConcurrentRuns ?? 3;
     this.progressPatchIntervalMs =
       deps.progressPatchIntervalMs ?? DEFAULT_PROGRESS_PATCH_INTERVAL_MS;
@@ -229,7 +233,8 @@ export class Orchestrator {
     if (existing && existing > now) {
       return true;
     }
-    this.seenMessageIds.set(key, now + this.dedupTtlMs);
+    const ttlMs = key.startsWith('slash:') ? Math.max(SLASH_DEDUP_TTL_MS, this.dedupTtlMs) : this.dedupTtlMs;
+    this.seenMessageIds.set(key, now + ttlMs);
     return false;
   }
 
@@ -379,6 +384,15 @@ export class Orchestrator {
     if (slash) {
       if (this.markAndCheckDuplicate(`slash:${msg.messageId}`)) {
         return;
+      }
+      if ((slash.kind === 'stop' || slash.kind === 'reset') && msg.createdAtMs !== undefined) {
+        const ageMs = Date.now() - msg.createdAtMs;
+        if (ageMs > this.staleControlMaxAgeMs) {
+          console.warn(
+            `${new Date().toISOString()} [Orchestrator] Ignored stale /${slash.kind} messageId=${msg.messageId} ageMs=${ageMs} chat=${msg.chatId}`,
+          );
+          return;
+        }
       }
       await this.handleSlashCommand(msg, sessionKey, slash);
       return;
@@ -615,6 +629,9 @@ export class Orchestrator {
             stoppedCount += 1;
           }
         }
+        console.log(
+          `${new Date().toISOString()} [Orchestrator] /stop messageId=${msg.messageId} chatId=${msg.chatId} createdAtMs=${msg.createdAtMs ?? '-'} stoppedCount=${stoppedCount}`,
+        );
         const sent = await responder.sendMarkdownCard(
           msg.chatId,
           stoppedCount > 0

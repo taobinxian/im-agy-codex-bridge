@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { DWClient, TOPIC_ROBOT } from 'dingtalk-stream';
+import { messageCreationTime } from '../channels/message-time.js';
 import type {
   BotMessenger, IncomingMessage, MarkdownCardOptions, SendLocalFileResult, SendMarkdownCardOptions,
 } from '../channels/types.js';
@@ -16,6 +17,7 @@ export interface DingTalkRobotPayload {
   conversationType: string;
   conversationId: string;
   msgId: string;
+  createAt?: number;
   msgtype: string;
   text?: { content?: string };
   content?: { richText?: Array<{ type?: string; text?: string }>; recognition?: string };
@@ -60,6 +62,7 @@ export function normalizeDingTalkRobotMessage(
     botId,
     chatId: raw.conversationId,
     messageId: raw.msgId,
+    ...messageCreationTime(raw.createAt),
     chatType,
     orgCorpId: raw.senderCorpId?.trim() || raw.chatbotCorpId?.trim() || undefined,
     senderUserId,

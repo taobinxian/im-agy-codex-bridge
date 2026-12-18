@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { WSClient, generateReqId, type BaseMessage, type WSClientOptions, type WsFrame } from '@wecom/aibot-node-sdk';
+import { messageCreationTime } from '../channels/message-time.js';
 import type {
   BotMessenger, IncomingMessage, MarkdownCardOptions, SendLocalFileResult, SendMarkdownCardOptions,
 } from '../channels/types.js';
@@ -64,6 +65,7 @@ export function normalizeWeComFrame(
     channel: 'wecom',
     botId,
     messageId: body.msgid,
+    ...messageCreationTime(body.create_time),
     chatId,
     chatType,
     senderType: 'user',
