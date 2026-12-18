@@ -34,6 +34,7 @@ export function normalizeWeixinMessage(raw: WeixinMessage, botId: BotId): Incomi
     channel: 'weixin',
     botId,
     messageId: String(raw.message_id ?? raw.msg_id ?? `${userId}:${raw.create_time_ms ?? Date.now()}`),
+    ...(raw.create_time_ms !== undefined && { createdAtMs: raw.create_time_ms }),
     chatId: userId,
     chatType: 'p2p',
     senderUserId: userId,

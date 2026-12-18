@@ -167,6 +167,7 @@ export function normalizeTelegramUpdate(
     channel: 'telegram',
     botId: identity.botId,
     messageId: encodeTelegramMessageId(msg.chat.id, msg.message_id),
+    ...(msg.date !== undefined && { createdAtMs: msg.date * 1000 }),
     chatId: String(msg.chat.id),
     chatType,
     threadId: msg.message_thread_id !== undefined ? String(msg.message_thread_id) : undefined,

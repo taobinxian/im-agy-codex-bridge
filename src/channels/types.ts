@@ -13,6 +13,7 @@ export interface IncomingMessage {
   channel?: ChannelKind;
   botId: BotId;
   messageId: string;
+  createdAtMs?: number;
   chatId: string;
   chatType: 'p2p' | 'group';
   orgCorpId?: string;

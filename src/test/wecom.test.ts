@@ -100,10 +100,11 @@ test('WeCom normalizes group mentions, DM IDs, mixed text, voice and quoted cont
     text: 'run tests', mentionedSelf: true, mentions: [],
   });
   const dm = normalize(frame({
-    chattype: 'single', text: { content: 'reply' },
+    chattype: 'single', create_time: 1700000000, text: { content: 'reply' },
     quote: { msgtype: 'text', text: { content: 'earlier' } },
   }))!;
   assert.equal(dm.chatType, 'p2p');
+  assert.equal(dm.createdAtMs, 1700000000000);
   assert.equal(dm.chatId, 'staff');
   assert.equal(dm.text, 'reply\n\n[引用] earlier');
   assert.equal(normalize(frame({
