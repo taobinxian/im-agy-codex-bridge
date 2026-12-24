@@ -30,7 +30,7 @@ import {
 import { AgyRunAbortedError, AgyRunner, type AgyRunInput, type AgyRunResult } from './runners/agy-runner.js';
 import { buildCodexSessionName, CodexRunner, type CodexRunInput, type CodexRunResult } from './runners/codex-runner.js';
 import type { ProgressStep, RunnerProgress } from './runners/process-utils.js';
-import { listCodexProjectRoots, StateStore } from './state.js';
+import { listCodexProjectRoots, type RecentMessage, StateStore } from './state.js';
 
 export type { BotMessenger, MarkdownCardOptions, SendLocalFileResult, SendMarkdownCardOptions };
 
@@ -71,6 +71,8 @@ export interface ParallelDispatchInput {
   prompt: string;
   activeSenderKey?: string;
   incomingSenderKey?: string;
+  sameSenderAutoParallel?: boolean;
+  recentMessages?: readonly RecentMessage[];
   activePrompt?: string;
   elapsedMs?: number;
 }
@@ -105,10 +107,12 @@ export function shouldDispatchParallelWorker(input: ParallelDispatchInput): Para
 
   const text = prompt.trim();
   if (activeSenderKey && incomingSenderKey && activeSenderKey !== incomingSenderKey) return { parallel: false };
-  if (/^(?:另开一个|新开一个|新开会话|并行处理|另一件事|换个话题|无关上一个|独立任务)/.test(text)) {
+  if (/^(?:另开一个|新开一个|新开会话|并行处理|并行跑|另一件事|换个话题|无关上一个|独立任务|\/parallel(?:\s|$))/i.test(text)) {
     return { parallel: true, reason: 'explicit-new-topic' };
   }
-  const { activePrompt = '', elapsedMs = 0 } = input;
+  if (!input.sameSenderAutoParallel) return { parallel: false };
+
+  const { activePrompt = '', elapsedMs = 0, recentMessages = [] } = input;
   if (elapsedMs <= 20_000 || text.length < 35) return { parallel: false };
   if (
     (MEDIA_OR_URL.test(text) && (elapsedMs <= 30_000 || MATERIAL_REFERENCE.test(activePrompt))) ||
@@ -116,11 +120,11 @@ export function shouldDispatchParallelWorker(input: ParallelDispatchInput): Para
   ) return { parallel: false };
   if (
     /^(?:继续|好的|好|行|嗯|ok|yes|no|可以|做吧|开工|确认|同意|开始|重试|再试一次|选\s*[A-Za-z0-9一二三四五]|[A-Da-d1-4]|最[直干简]|都需要|都要|都要做|全部|算了|取消|停|等等)[。！!？?\s]*$/i.test(text) ||
-    /(?:接着|继续|刚才|刚刚|上面那个|上面的|上一条|上图|这张图|这个图|原图|前面那个|再改|顺手|顺便|还要|补充|再加|突出|重点|用图片|发出来|发群里|这个|这份|那份|它|国外|同类|还有|同时|一并|顺带|为什么|怎么|能不能|可以吗|修改|改一下|换一下|加上|改成|去掉|换成|啥进度|好了吗|做完了吗|完事了吗)/.test(text)
+    /(?:接着|继续|刚才|刚刚|上面那个|上面的|上一条|上图|这张图|这个图|原图|前面那个|再改|顺手|顺便|还要|补充|再加|突出|重点|用图片|发出来|发群里|这个|这几个|这些|那些|是不是|大屏|这份|那份|它|国外|同类|还有|同时|一并|顺带|为什么|怎么|能不能|可以吗|修改|改一下|换一下|加上|改成|去掉|换成|啥进度|好了吗|做完了吗|完事了吗)/.test(text)
   ) {
     return { parallel: false };
   }
-  const previous = topicTokens(activePrompt);
+  const previous = topicTokens([activePrompt, ...recentMessages.map((message) => message.text)].join('\n'));
   for (const token of topicTokens(text)) {
     if (previous.has(token)) return { parallel: false };
   }
@@ -460,6 +464,10 @@ export class Orchestrator {
       return;
     }
 
+    // Snapshot before append so the incoming prompt cannot match itself.
+    const recentMessages = this.config.sameSenderAutoParallel
+      ? this.stateStore.getSession(sessionKey).recentMessages.slice()
+      : undefined;
     if (!this.markAndCheckDuplicate(`ctx:${msg.messageId}`)) {
       await this.stateStore.appendMessage(sessionKey, {
         senderName: activeSenderName,
@@ -486,7 +494,7 @@ export class Orchestrator {
       replyParentId: msg.parentId,
       replyRootId: msg.rootId,
       hopCount: 0,
-    });
+    }, recentMessages);
   }
 
   private async handleSlashCommand(
@@ -721,7 +729,7 @@ export class Orchestrator {
       .catch(() => undefined);
   }
 
-  private enqueueBotTurn(params: BotTurnParams): void {
+  private enqueueBotTurn(params: BotTurnParams, recentMessages?: readonly RecentMessage[]): void {
     const baseQueueKey = `${params.targetBot}:${params.sessionKey}`;
     const quotedRoute = this.stateStore.getMessageRoute(params.replyParentId)
       ?? this.stateStore.getMessageRoute(params.replyRootId);
@@ -750,6 +758,8 @@ export class Orchestrator {
         prompt: params.prompt,
         activeSenderKey: turn.senderKey,
         incomingSenderKey: params.senderKey,
+        sameSenderAutoParallel: this.config.sameSenderAutoParallel,
+        recentMessages,
         activePrompt: turn.parentPrompt ? turn.parentPrompt + '\n' + turn.prompt : turn.prompt,
         elapsedMs: now - startedAt,
       });

@@ -141,6 +141,7 @@ export interface AppConfig {
   maxBotHops: number;
   maxConcurrentRuns?: number;
   mergeInterruptWindowSec?: number;
+  sameSenderAutoParallel?: boolean;
   blockedPathPatterns: string[];
   stateFile: string;
 }
@@ -543,6 +544,7 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     maxBotHops: parsePositiveInt(process.env.MAX_BOT_HOPS, 6),
     maxConcurrentRuns: parsePositiveInt(process.env.MAX_CONCURRENT_RUNS, 3),
     mergeInterruptWindowSec: parseNonNegativeInt(process.env.MERGE_INTERRUPT_WINDOW_SEC, 15),
+    sameSenderAutoParallel: parseBoolean(process.env.SAME_SENDER_AUTO_PARALLEL, false),
     blockedPathPatterns: [
       ...parseCsvSet(process.env.BLOCKED_PATH_PATTERNS),
       ...weixinFiles.filter((file): file is string => Boolean(file))

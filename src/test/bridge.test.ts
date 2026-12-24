@@ -653,6 +653,7 @@ function setupDispatch(t: TestContext, options: {
   botId?: BotId;
   freshFinal?: boolean;
   mergeInterruptWindowSec?: number;
+  sameSenderAutoParallel?: boolean;
   rejectAbort?: boolean;
   agyRunner?: AgyRunnerLike;
 } = {}) {
@@ -660,6 +661,7 @@ function setupDispatch(t: TestContext, options: {
   const config = createTestConfig(tmpDir);
   const stateStore = new StateStore(config.stateFile, tmpDir);
   config.mergeInterruptWindowSec = options.mergeInterruptWindowSec;
+  config.sameSenderAutoParallel = options.sameSenderAutoParallel;
   const channel = options.dingTalk ? 'dingtalk' : 'feishu';
   if (options.dingTalk) {
     config.dingtalk = {
@@ -728,15 +730,99 @@ function setupDispatch(t: TestContext, options: {
   return { send, start, finish, runs, completed, bot, session, stateStore, orchestrator };
 }
 
-test('related turns stay together across long prompts, media pairs and topic overlaps', () => {
+test('same-sender parallelism requires an explicit prefix by default, regardless of age or content', () => {
   const base = {
     chatType: 'p2p', senderRole: 'user', activeSenderKey: 'A', incomingSenderKey: 'A',
-    activePrompt: '分析梅钢洛神板市场机会和销售渠道', elapsedMs: 60_000,
+    activePrompt: '分析洛神板', elapsedMs: 86_400_000,
+  } as const;
+  const unrelated = '请整理本周数据库慢查询日志，按耗时降序列出前十条语句并分别给出索引优化建议';
+  for (const prefix of ['', 'https://example.org ', '[钉钉图片] ', '[飞书文件] ', '/parallelism ', '提到了另开一个']) {
+    assert.deepEqual(shouldDispatchParallelWorker({ ...base, prompt: prefix + unrelated }), { parallel: false });
+  }
+  for (const prompt of ['另开一个', '新开一个', '新开会话', '并行处理', '并行跑', '另一件事', '换个话题', '无关上一个', '独立任务', '/parallel', ' /PARALLEL 继续']) {
+    assert.deepEqual(shouldDispatchParallelWorker({ ...base, elapsedMs: 1, prompt }), { parallel: true, reason: 'explicit-new-topic' });
+    assert.deepEqual(shouldDispatchParallelWorker({ ...base, senderRole: 'agy', prompt }), { parallel: false });
+  }
+});
+
+test('loadConfig disables SAME_SENDER_AUTO_PARALLEL unless explicitly enabled', () => {
+  const previous = process.env.SAME_SENDER_AUTO_PARALLEL;
+  try {
+    const read = () => loadConfig({ requireBothApps: false, envFile: '/nonexistent/.env' }).sameSenderAutoParallel;
+    delete process.env.SAME_SENDER_AUTO_PARALLEL;
+    assert.equal(read(), false);
+    process.env.SAME_SENDER_AUTO_PARALLEL = 'true';
+    assert.equal(read(), true);
+    process.env.SAME_SENDER_AUTO_PARALLEL = 'false';
+    assert.equal(read(), false);
+  } finally {
+    if (previous === undefined) delete process.env.SAME_SENDER_AUTO_PARALLEL;
+    else process.env.SAME_SENDER_AUTO_PARALLEL = previous;
+  }
+});
+
+test('Feishu dashboard feedback 66 seconds apart continues in the original Agy conversation', async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const { start, send, runs, finish, bot, session } = setupDispatch(t);
+  const first = await start('a', 'agy都归类为对话了？这个不合理吧。codex只做后端编程，其他所有的活都是agy干的') as AgyRunInput;
+  const detail = '日常协同/高危审批/高峰满载/夜间值守这几个有必要拆开吗？是不是直接合并一个大屏页面就可以了？';
+  now += 66_000;
+  await send('b', detail);
+  assert.equal(runs.length, 1);
+  assert.equal(first.signal?.aborted, false);
+  assert.match(bot.sent.at(-1)!.text, /已合并接入当前同一会话/);
+  await finish(0, 'a');
+  await waitForDispatch(() => runs.length === 2);
+  assert.equal(first.conversationId, 'primary');
+  assert.equal((runs[1].input as AgyRunInput).conversationId, first.conversationId);
+  assert.equal(runs[1].input.prompt, detail);
+  await finish(1, 'b');
+  assert.equal(session.agyConversationId, 'primary');
+  assert.ok(!bot.sent.some((card) => card.text.includes('开启独立会话')));
+});
+
+test('/parallel starts a separate worker even with a pending same-sender supplement', async (t) => {
+  const { start, send, finish, runs } = setupDispatch(t);
+  const first = await start('a', '核对订单');
+  first.onProgress?.({ toolEvent: 'read_file' });
+  await send('b', '加上本周数据');
+  const other = await start('c', '/parallel 核对订单归档规则') as AgyRunInput;
+  assert.equal(other.conversationId, undefined);
+  assert.equal(first.signal?.aborted, false);
+  await finish(1, 'c');
+  await finish(0, 'a');
+  await waitForDispatch(() => runs.length === 3);
+  assert.equal(runs[2].input.prompt, '加上本周数据');
+  assert.equal((runs[2].input as AgyRunInput).conversationId, 'primary');
+  await finish(2, 'b');
+});
+
+test('opt-in matching uses earlier chat history even when the active prompt has no shared words', async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const { start, send, finish, runs } = setupDispatch(t, { sameSenderAutoParallel: true });
+  await send('history', '之前讨论过夜间值守', { mentionedSelf: false });
+  await start('a', '核对订单');
+  now += 66_000;
+  const prompt = '夜间值守模块需要展示当班人员的实时在线状态、紧急联系人和下一次自动巡检时间';
+  await send('b', prompt);
+  assert.equal(runs.length, 1);
+  await finish(0, 'a');
+  await waitForDispatch(() => runs.length === 2);
+  assert.equal((runs[1].input as AgyRunInput).conversationId, 'primary');
+  await finish(1, 'b');
+});
+
+test('opt-in related turns stay together across long prompts, media pairs and topic overlaps', () => {
+  const base = {
+    chatType: 'p2p', senderRole: 'user', activeSenderKey: 'A', incomingSenderKey: 'A',
+    activePrompt: '分析梅钢洛神板市场机会和销售渠道', elapsedMs: 60_000, sameSenderAutoParallel: true,
   } as const;
   const unrelated = '请整理本周数据库慢查询日志，按耗时降序列出前十条语句并分别给出索引优化建议';
   const check = (prompt: string, elapsedMs = 60_000, activePrompt: string = base.activePrompt) =>
     shouldDispatchParallelWorker({ ...base, prompt, activePrompt, elapsedMs });
-  for (const text of ['洛神板', '用图片发出来', '国外同类', '还要', '顺带', '这份', '突出', '能不能']) {
+  for (const text of ['洛神板', '用图片发出来', '国外同类', '还要', '顺带', '这份', '突出', '能不能', '这几个', '这些', '那些', '是不是', '大屏']) {
     assert.equal(check(text + unrelated).parallel, false, text);
   }
   assert.equal(check('Kubernetes ' + unrelated, 60_000, '排查 kubernetes 部署').parallel, false);
@@ -850,10 +936,10 @@ test('an early merge resumes the conversation ID emitted by a fresh Agy child be
   assert.equal(bot.sent.length, 1);
 });
 
-test('a late long related follow-up waits while an unrelated long prompt runs independently', async (t) => {
+test('opt-in matching allows unrelated prompts without matching the incoming message against itself', async (t) => {
   let now = Date.now();
   t.mock.method(Date, 'now', () => now);
-  const { start, send, runs, finish } = setupDispatch(t);
+  const { start, send, runs, finish } = setupDispatch(t, { sameSenderAutoParallel: true });
   const first = await start('a', '分析梅钢洛神板');
   now += 35_000;
   const prompt = '调研洛神板在日韩市场的落地项目，按住宅、医院、学校和公共建筑分别列出真实案例';
