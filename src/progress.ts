@@ -332,6 +332,12 @@ export class AppendOnlyProgressLog {
     return { changed, text: this.text };
   }
 
+  appendMergeNotice(): string {
+    this.appendEntry('> 📎 已合并后续补充内容，正在一并处理...');
+    this.lastAppendAt = Date.now();
+    return this.text;
+  }
+
   appendCapNotice(elapsedSec: number): string {
     if (!this.capNoted) {
       this.capNoted = true;

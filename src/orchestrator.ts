@@ -27,7 +27,7 @@ import {
   renderFriendlyErrorCard,
   renderFriendlyProgressBody,
 } from './progress.js';
-import { AgyRunner, type AgyRunInput, type AgyRunResult } from './runners/agy-runner.js';
+import { AgyRunAbortedError, AgyRunner, type AgyRunInput, type AgyRunResult } from './runners/agy-runner.js';
 import { buildCodexSessionName, CodexRunner, type CodexRunInput, type CodexRunResult } from './runners/codex-runner.js';
 import type { ProgressStep, RunnerProgress } from './runners/process-utils.js';
 import { listCodexProjectRoots, StateStore } from './state.js';
@@ -71,11 +71,29 @@ export interface ParallelDispatchInput {
   prompt: string;
   activeSenderKey?: string;
   incomingSenderKey?: string;
+  activePrompt?: string;
+  elapsedMs?: number;
 }
 
 export interface ParallelDispatchDecision {
   parallel: boolean;
-  reason?: 'different-sender' | 'url-or-media' | 'independent-prompt';
+  reason?: 'different-sender' | 'explicit-new-topic' | 'independent-prompt';
+}
+
+const MEDIA_OR_URL = /https?:\/\/\S+|\[(?:飞书|钉钉|企业微信|企微|微信|Telegram)?(?:图片|视频|语音|文件|附件)(?:\]|下载失败)/i;
+const MATERIAL_REFERENCE = /文件|图片|材料|资料|附件|链接|宣传册|方案|文档|截图|视频|语音|PDF/i;
+const TOPIC_STOP_WORDS = new Set([
+  '帮我', '请帮', '请你', '一下', '一个', '需要', '任务', '处理', '进行', '分析', '整理', '输出', '给我', '然后', '可以', '列出', '分别', '给出', '并且',
+  'the', 'and', 'for', 'with', 'please', 'this', 'that', 'from', 'to', 'of', 'in', 'on', 'is', 'it', 'an', 'as',
+]);
+
+function topicTokens(text: string): Set<string> {
+  const tokens = new Set<string>();
+  for (const match of text.toLowerCase().matchAll(/(?=(\p{Script=Han}{2}))|[a-z][a-z0-9]+/gu)) {
+    const token = match[1] ?? match[0];
+    if (!TOPIC_STOP_WORDS.has(token)) tokens.add(token);
+  }
+  return tokens;
 }
 
 export function shouldDispatchParallelWorker(input: ParallelDispatchInput): ParallelDispatchDecision {
@@ -86,27 +104,39 @@ export function shouldDispatchParallelWorker(input: ParallelDispatchInput): Para
   }
 
   const text = prompt.trim();
-  if (/https?:\/\/\S+/i.test(text) || /\[(?:飞书|钉钉|企业微信|企微|微信|Telegram)?(?:图片|视频|语音|文件|附件)\]/i.test(text)) {
-    return { parallel: true, reason: 'url-or-media' };
+  if (activeSenderKey && incomingSenderKey && activeSenderKey !== incomingSenderKey) return { parallel: false };
+  if (/^(?:另开一个|新开一个|新开会话|并行处理|另一件事|换个话题|无关上一个|独立任务)/.test(text)) {
+    return { parallel: true, reason: 'explicit-new-topic' };
   }
+  const { activePrompt = '', elapsedMs = 0 } = input;
+  if (elapsedMs <= 20_000 || text.length < 35) return { parallel: false };
+  if (
+    (MEDIA_OR_URL.test(text) && (elapsedMs <= 30_000 || MATERIAL_REFERENCE.test(activePrompt))) ||
+    (MEDIA_OR_URL.test(activePrompt) && (elapsedMs <= 30_000 || MATERIAL_REFERENCE.test(text)))
+  ) return { parallel: false };
   if (
     /^(?:继续|好的|好|行|嗯|ok|yes|no|可以|做吧|开工|确认|同意|开始|重试|再试一次|选\s*[A-Za-z0-9一二三四五]|[A-Da-d1-4]|最[直干简]|都需要|都要|都要做|全部|算了|取消|停|等等)[。！!？?\s]*$/i.test(text) ||
-    /(?:接着|继续|刚才|刚刚|上面那个|上面的|上一条|上图|这张图|这个图|原图|前面那个|再改|顺手改|顺便改|改一下|换一下|补充一下|加上|改成|去掉|换成|啥进度|好了吗|做完了吗|完事了吗|怎么还没)/.test(text)
+    /(?:接着|继续|刚才|刚刚|上面那个|上面的|上一条|上图|这张图|这个图|原图|前面那个|再改|顺手|顺便|还要|补充|再加|突出|重点|用图片|发出来|发群里|这个|这份|那份|它|国外|同类|还有|同时|一并|顺带|为什么|怎么|能不能|可以吗|修改|改一下|换一下|加上|改成|去掉|换成|啥进度|好了吗|做完了吗|完事了吗)/.test(text)
   ) {
     return { parallel: false };
   }
-  if (text.length >= 28) return { parallel: true, reason: 'independent-prompt' };
-  return { parallel: false };
+  const previous = topicTokens(activePrompt);
+  for (const token of topicTokens(text)) {
+    if (previous.has(token)) return { parallel: false };
+  }
+  return { parallel: true, reason: 'independent-prompt' };
 }
 
-interface ActiveTurnHandle {
-  queueKey: string;
-  baseSessionKey: string;
-  targetBot: BotId;
-  ephemeral: boolean;
-  senderKey?: string;
+interface QueuedTurn extends BotTurnParams {
+  queuedAt: number;
+  // A short instruction like “做一张图” inherits the topic for matching, never for re-execution.
+  parentPrompt?: string;
+}
+
+interface ActiveTurnHandle extends QueuedTurn {
   bot: BotMessenger;
-  chatId: string;
+  abortReason?: 'user-stop' | 'merge-restart' | 'shutdown';
+  hasSubstantiveProgress: boolean;
   progressMsgId?: string;
   startedAt: number;
   promptExcerpt: string;
@@ -140,6 +170,18 @@ interface BotTurnParams {
   hopCount: number;
 }
 
+function sameUser(a: BotTurnParams, b: BotTurnParams): boolean {
+  return a.senderRole === 'user' && b.senderRole === 'user' &&
+    (a.senderKey && b.senderKey ? a.senderKey === b.senderKey : a.chatType === 'p2p');
+}
+
+function mergeSupplement(turn: BotTurnParams, incoming: BotTurnParams, early = false): void {
+  const label = early ? '以下是用户在任务刚启动时连续发来的同一件事的补充要求，请合并一并处理' : '用户追加补充';
+  turn.prompt += `\n\n[${label}]\n${incoming.prompt}`;
+  turn.inboundMentionUserIds = [...new Set([...(turn.inboundMentionUserIds ?? []), ...(incoming.inboundMentionUserIds ?? [])])];
+  turn.replyToMessageId = incoming.replyToMessageId ?? turn.replyToMessageId;
+}
+
 const DEFAULT_DEDUP_TTL_MS = 10 * 60 * 1000;
 const SLASH_DEDUP_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_PROGRESS_PATCH_INTERVAL_MS = 5000;
@@ -169,9 +211,8 @@ export class Orchestrator {
   private readonly finalNewMessageAfterSec: number;
 
   private readonly seenMessageIds = new Map<string, number>();
-  private readonly queues = new Map<string, Promise<void>>();
-  private readonly pendingCounts = new Map<string, number>();
-  private readonly primarySenderByQueue = new Map<string, string>();
+  // The head is the running turn. Restarting it never changes the queue length.
+  private readonly queues = new Map<string, QueuedTurn[]>();
   private parallelWorkerSeq = 0;
   private readonly activeTurns = new Map<string, ActiveTurnHandle>();
   private shuttingDown = false;
@@ -493,12 +534,12 @@ export class Orchestrator {
         const codexName = buildCodexSessionName(sessionKey, session.cwd, session.codexSessionEpoch);
         const botStatus = (botId: BotId, details: string) => {
           const activeTurns = [...this.activeTurns.values()].filter(
-            (turn) => turn.baseSessionKey === sessionKey && turn.targetBot === botId,
+            (turn) => turn.sessionKey === sessionKey && turn.targetBot === botId,
           );
           const baseKey = `${botId}:${sessionKey}`;
-          const pending = [...this.pendingCounts.entries()]
+          const pending = [...this.queues.entries()]
             .filter(([key]) => key === baseKey || key.startsWith(`${baseKey}:`))
-            .reduce((sum, [, count]) => sum + count, 0);
+            .reduce((sum, [, queue]) => sum + queue.length, 0);
           const badge = activeTurns.length === 0
             ? `⚪ 空闲（排队 ${pending}）`
             : activeTurns.length === 1
@@ -605,13 +646,22 @@ export class Orchestrator {
       }
 
       case 'reset': {
+        for (const [key, queue] of this.queues) {
+          if (queue[0].sessionKey !== sessionKey) continue;
+          queue.splice(1);
+          const turn = this.activeTurns.get(key);
+          if (turn) {
+            turn.abortReason = 'user-stop';
+            turn.controller.abort();
+          }
+        }
         const prevCodexSession = buildCodexSessionName(
           sessionKey,
           session.cwd,
           session.codexSessionEpoch,
         );
-        await this.codexRunner.closeSession(session.cwd, prevCodexSession);
         await this.stateStore.resetSession(sessionKey);
+        await this.codexRunner.closeSession(session.cwd, prevCodexSession);
         const sent = await responder.sendMarkdownCard(
           msg.chatId,
           `🔄 已重置当前会话的 Antigravity 与 Codex 上下文（工作目录保持为 \`${session.cwd}\`）。`,
@@ -624,7 +674,8 @@ export class Orchestrator {
       case 'stop': {
         let stoppedCount = 0;
         for (const turn of this.activeTurns.values()) {
-          if (turn.baseSessionKey === sessionKey) {
+          if (turn.sessionKey === sessionKey) {
+            turn.abortReason = 'user-stop';
             turn.controller.abort();
             stoppedCount += 1;
           }
@@ -663,11 +714,11 @@ export class Orchestrator {
     return parts.join(' · ');
   }
 
-  private formatActiveTurnSummary(queueKey: string): string | undefined {
-    for (const turn of this.activeTurns.values()) {
-      if (turn.queueKey === queueKey) return this.formatTurnSummary(turn);
-    }
-    return undefined;
+  private sendQueueNotice(params: BotTurnParams, text: string): void {
+    void this.bots[params.targetBot]
+      .sendMarkdownCard(params.chatId, text, { replyToMessageId: params.replyToMessageId, template: 'grey' })
+      .then((ids) => this.markSentMessageIds(ids))
+      .catch(() => undefined);
   }
 
   private enqueueBotTurn(params: BotTurnParams): void {
@@ -688,81 +739,103 @@ export class Orchestrator {
       }
     }
 
-    let concurrencyLimitHit = false;
-    const baseAhead = this.pendingCounts.get(baseQueueKey) ?? 0;
-    if (!params.queueKeyOverride && baseAhead > 0) {
-      const activeSenderKey = [...this.activeTurns.values()].find((turn) => turn.queueKey === baseQueueKey)?.senderKey
-        ?? this.primarySenderByQueue.get(baseQueueKey);
-      const decision = shouldDispatchParallelWorker({
+    const key = params.queueKeyOverride ?? baseQueueKey;
+    const active = this.activeTurns.get(key);
+    const queue = this.queues.get(key);
+    const now = Date.now();
+    const decide = (turn: QueuedTurn, startedAt: number) =>
+      shouldDispatchParallelWorker({
         chatType: params.chatType,
         senderRole: params.senderRole,
         prompt: params.prompt,
-        activeSenderKey,
+        activeSenderKey: turn.senderKey,
         incomingSenderKey: params.senderKey,
+        activePrompt: turn.parentPrompt ? turn.parentPrompt + '\n' + turn.prompt : turn.prompt,
+        elapsedMs: now - startedAt,
       });
-      const activeConcurrent = this.pendingCounts.size;
-      if (decision.parallel && this.maxConcurrentRuns > 1) {
-        if (activeConcurrent < this.maxConcurrentRuns) {
-          this.parallelWorkerSeq += 1;
-          params.queueKeyOverride = `${baseQueueKey}:worker:${this.parallelWorkerSeq}`;
+
+    // A follow-up may belong to a waiting sender even if a different user owns the head.
+    if (queue) {
+      for (let i = queue.length - 1; i > 0; i -= 1) {
+        const waiting = queue[i];
+        if (!sameUser(waiting, params)) continue;
+        if (!decide(waiting, waiting.queuedAt).parallel) {
+          mergeSupplement(waiting, params);
+          waiting.queuedAt = now;
+          this.sendQueueNotice(params, '📎 已将补充内容合并到排队中的同一任务，将一并处理（同一会话，不单开）');
+          return;
+        }
+        break;
+      }
+    }
+
+    let concurrencyLimitHit = false;
+    let followUp = false;
+    if (!params.queueKeyOverride && active) {
+      const decision = decide(active, active.startedAt);
+      if (decision.parallel) {
+        if (this.queues.size < this.maxConcurrentRuns) {
+          params.queueKeyOverride = `${baseQueueKey}:worker:${++this.parallelWorkerSeq}`;
           params.ephemeralSession = true;
         } else {
-          concurrencyLimitHit = true;
+          concurrencyLimitHit = this.maxConcurrentRuns > 1;
         }
+      } else if (sameUser(active, params) && (!active.abortReason || active.abortReason === 'merge-restart')) {
+        const windowMs = (this.config.mergeInterruptWindowSec ?? 15) * 1000;
+        if (windowMs > 0 && now - active.startedAt <= windowMs && !active.hasSubstantiveProgress) {
+          mergeSupplement(active, params, true);
+          active.abortReason = 'merge-restart';
+          active.controller.abort();
+          return;
+        }
+        followUp = true;
       }
     }
 
     const effectiveQueueKey = params.queueKeyOverride ?? baseQueueKey;
-    const effectiveAhead = this.pendingCounts.get(effectiveQueueKey) ?? 0;
-    this.pendingCounts.set(effectiveQueueKey, effectiveAhead + 1);
-    if (!params.queueKeyOverride && effectiveAhead === 0 && params.senderKey) {
-      this.primarySenderByQueue.set(baseQueueKey, params.senderKey);
-    }
-
-    if (effectiveAhead > 0) {
-      const bot = this.bots[params.targetBot];
-      const liveSummary = this.formatActiveTurnSummary(effectiveQueueKey);
-      const aheadSummary = effectiveAhead === 1
+    const pending = this.queues.get(effectiveQueueKey) ?? [];
+    const ahead = pending.length;
+    pending.push({ ...params, queuedAt: now, parentPrompt: followUp ? active?.prompt : undefined });
+    if (ahead > 0) {
+      if (followUp) {
+        this.sendQueueNotice(params, '📎 已合并接入当前同一会话（不会新开会话），当前步骤完成后立即一并处理');
+        return;
+      }
+      const aheadSummary = ahead === 1
         ? '前面有 **1 个任务正在处理**'
-        : `前面还有 **${effectiveAhead}** 个任务（1 个处理中，${effectiveAhead - 1} 个排队中）`;
+        : `前面还有 **${ahead}** 个任务（1 个处理中，${ahead - 1} 个排队中）`;
       const limitNotice = concurrencyLimitHit ? `已达并行上限 ${this.maxConcurrentRuns}，` : '';
       const queueLines = [
         `⏳ 已收到，${limitNotice}${aheadSummary}，已为你排队（发送 \`/stop\` 可取消当前任务）。`,
       ];
-      if (liveSummary) {
-        queueLines.push(`> 当前任务进展：${liveSummary}`);
-      }
-      void bot
-        .sendMarkdownCard(params.chatId, queueLines.join('\n'), {
-          replyToMessageId: params.replyToMessageId,
-          template: 'grey',
-        })
-        .then((ids) => this.markSentMessageIds(ids))
-        .catch(() => undefined);
+      if (active) queueLines.push(`> 当前任务进展：${this.formatTurnSummary(active)}`);
+      this.sendQueueNotice(params, queueLines.join('\n'));
+      return;
     }
 
-    const prev = this.queues.get(effectiveQueueKey) ?? Promise.resolve();
-    const next = prev
-      .then(() => this.executeBotTurn(params))
-      .catch((err) => {
-        console.error(`[Orchestrator] Queue error for ${effectiveQueueKey}:`, err);
-      });
-    this.queues.set(effectiveQueueKey, next);
+    this.queues.set(effectiveQueueKey, pending);
+    void this.drainQueue(effectiveQueueKey, pending);
   }
 
-  private async executeBotTurn(params: BotTurnParams): Promise<void> {
-    if (this.shuttingDown) return;
+  private async drainQueue(key: string, queue: QueuedTurn[]): Promise<void> {
+    while (queue.length && !this.shuttingDown) {
+      try {
+        await this.executeBotTurn(queue[0], key);
+      } catch (err) {
+        console.error(`[Orchestrator] Queue error for ${key}:`, err);
+      } finally {
+        queue.shift();
+      }
+    }
+    this.queues.delete(key);
+  }
+
+  private async executeBotTurn(params: QueuedTurn, activeKey: string): Promise<void> {
     const bot = this.bots[params.targetBot];
     const supportsCardEdit = bot.supportsCardEdit !== false;
     const appendOnlyProgress = supportsCardEdit && Boolean(bot.appendOnlyCardStream);
     const suppressInitialProgress = Boolean(bot.suppressInitialProgressMessage);
     const peerBotId: BotId = params.targetBot === 'agy' ? 'codex' : 'agy';
-    const activeKey = params.queueKeyOverride ?? `${params.targetBot}:${params.sessionKey}`;
-    if (!params.ephemeralSession && params.senderKey) {
-      this.primarySenderByQueue.set(activeKey, params.senderKey);
-    }
-    const controller = new AbortController();
-
     const session = this.stateStore.getSession(params.sessionKey);
     const startedAt = Date.now();
     const isParallelFresh = Boolean(params.ephemeralSession && !params.overrideAgyConversationId && !params.overrideCodexSessionKey);
@@ -780,19 +853,15 @@ export class Orchestrator {
     const turnId = `${activeKey}:${startedAt}:${Math.random().toString(36).slice(2, 8)}`;
     const prompt = params.prompt.replace(/\s+/g, ' ').trim();
     const activeTurn: ActiveTurnHandle = {
-      queueKey: activeKey,
-      baseSessionKey: params.sessionKey,
-      targetBot: params.targetBot,
-      ephemeral: Boolean(params.ephemeralSession),
-      senderKey: params.senderKey,
+      ...params,
+      hasSubstantiveProgress: false,
       bot,
-      chatId: params.chatId,
       startedAt,
       promptExcerpt: prompt.length > 28 ? `${prompt.slice(0, 28)}...` : prompt,
       statusLine: '正在思考与分析任务...',
-      controller,
+      controller: new AbortController(),
     };
-    this.activeTurns.set(turnId, activeTurn);
+    this.activeTurns.set(activeKey, activeTurn);
 
     const toolEvents: string[] = [];
     let statusLine = '';
@@ -892,7 +961,7 @@ export class Orchestrator {
     };
 
     const flushProgressPatch = () => {
-      if (finished || !progressMsgId || patchDisabled || rotating) {
+      if (finished || activeTurn.controller.signal.aborted || !progressMsgId || patchDisabled || rotating) {
         return;
       }
       const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
@@ -1078,6 +1147,7 @@ export class Orchestrator {
 
     const onProgress = (update: RunnerProgress) => {
       if (finished) return;
+      if (update.toolEvent || update.partialText?.trim()) activeTurn.hasSubstantiveProgress = true;
       let changed = false;
       if (update.statusLine && update.statusLine !== statusLine) {
         statusLine = update.statusLine;
@@ -1149,68 +1219,93 @@ export class Orchestrator {
         }
       }
       if (this.shuttingDown) return;
-      let rawReply = '';
-      let resolvedAgyConvId: string | undefined;
+      let rawReply: string;
+      let resolvedAgyConvId = params.targetBot === 'agy'
+        ? (params.ephemeralSession ? params.overrideAgyConversationId : session.agyConversationId)
+        : undefined;
       let resolvedCodexKey: string | undefined;
       let resolvedCodexEpoch: number | undefined;
 
-      if (params.targetBot === 'agy') {
-        const conversationId = params.ephemeralSession ? params.overrideAgyConversationId : session.agyConversationId;
-        const res = await this.agyRunner.run({
-          cwd: session.cwd,
-          prompt: params.prompt,
-          senderName: params.senderName,
-          senderUserId: params.senderUserId,
-          inboundMentionUserIds: params.inboundMentionUserIds,
-          senderRole: params.senderRole === 'codex' ? 'codex' : 'user',
-          channel: this.channel,
-          chatType: params.chatType,
-          orgCorpId: params.orgCorpId,
-          disableRelay: this.disableRelay,
-          conversationId,
-          recentMessages: session.recentMessages,
-          signal: controller.signal,
-          onProgress,
-        });
-        rawReply = res.replyText;
-        resolvedAgyConvId = res.conversationId ?? conversationId;
-        if (!params.ephemeralSession && res.conversationId && res.conversationId !== session.agyConversationId) {
-          await this.stateStore.setAgyConversationId(params.sessionKey, res.conversationId);
+      const restarting = () => activeTurn.abortReason === 'merge-restart';
+      // Retry only the runner. The queue head, reaction, timers and progress card belong to the logical turn.
+      while (true) {
+        if (restarting()) {
+          await inFlightPatch;
+          if (this.shuttingDown) return;
+          if (progressMsgId && supportsCardEdit && restarting()) {
+            const body = appendOnlyLog?.appendMergeNotice() ?? '📎 已合并后续补充内容，正在一并处理...';
+            await bot.updateMarkdownCard(progressMsgId, body, { template: 'wathet' }).catch(() => false);
+            lastPatchAt = Date.now();
+            patchPending = false;
+          }
+          if (restarting()) {
+            activeTurn.abortReason = undefined;
+            activeTurn.controller = new AbortController();
+          }
         }
-      } else {
-        const codexSessionKey = params.ephemeralSession
-          ? (params.overrideCodexSessionKey ?? `${params.sessionKey}::worker::${turnId}`)
-          : params.sessionKey;
-        const codexEpoch = params.ephemeralSession ? (params.overrideCodexEpoch ?? 1) : session.codexSessionEpoch;
-        const res = await this.codexRunner.run({
-          sessionKey: codexSessionKey,
+        if (this.shuttingDown) return;
+        const { signal } = activeTurn.controller;
+        signal.throwIfAborted();
+        const input = {
           cwd: session.cwd,
-          epoch: codexEpoch,
-          prompt: params.prompt,
+          prompt: activeTurn.prompt,
           senderName: params.senderName,
           senderUserId: params.senderUserId,
-          inboundMentionUserIds: params.inboundMentionUserIds,
-          senderRole: params.senderRole === 'agy' ? 'agy' : 'user',
+          inboundMentionUserIds: activeTurn.inboundMentionUserIds,
           channel: this.channel,
           chatType: params.chatType,
           orgCorpId: params.orgCorpId,
           disableRelay: this.disableRelay,
           recentMessages: session.recentMessages,
-          signal: controller.signal,
-          onProgress,
-        });
-        rawReply = res.replyText;
-        resolvedCodexKey = codexSessionKey;
-        resolvedCodexEpoch = res.epoch ?? codexEpoch;
-        if (!params.ephemeralSession && typeof res.epoch === 'number' && res.epoch !== session.codexSessionEpoch) {
-          await this.stateStore.setCodexSessionEpoch(params.sessionKey, res.epoch);
+          signal,
+          onProgress: (update: RunnerProgress) => {
+            if (!signal.aborted) onProgress(update);
+          },
+        };
+        try {
+          if (params.targetBot === 'agy') {
+            const res = await this.agyRunner.run({
+              ...input,
+              senderRole: params.senderRole === 'codex' ? 'codex' : 'user',
+              conversationId: resolvedAgyConvId,
+            });
+            resolvedAgyConvId = res.conversationId ?? resolvedAgyConvId;
+            signal.throwIfAborted();
+            rawReply = res.replyText;
+          } else {
+            resolvedCodexKey = params.ephemeralSession
+              ? (params.overrideCodexSessionKey ?? `${params.sessionKey}::worker::${turnId}`)
+              : params.sessionKey;
+            const epoch = params.ephemeralSession ? (params.overrideCodexEpoch ?? 1) : session.codexSessionEpoch;
+            const res = await this.codexRunner.run({
+              ...input,
+              sessionKey: resolvedCodexKey,
+              epoch,
+              senderRole: params.senderRole === 'agy' ? 'agy' : 'user',
+            });
+            signal.throwIfAborted();
+            resolvedCodexEpoch = res.epoch ?? epoch;
+            rawReply = res.replyText;
+          }
+          break;
+        } catch (err) {
+          if (!restarting()) throw err;
+          if (err instanceof AgyRunAbortedError) resolvedAgyConvId = err.conversationId;
         }
+      }
+      activeTurn.hasSubstantiveProgress = true;
+      if (!params.ephemeralSession && resolvedAgyConvId && resolvedAgyConvId !== session.agyConversationId) {
+        await this.stateStore.setAgyConversationId(params.sessionKey, resolvedAgyConvId);
+      }
+      if (!params.ephemeralSession && resolvedCodexEpoch !== undefined && resolvedCodexEpoch !== session.codexSessionEpoch) {
+        await this.stateStore.setCodexSessionEpoch(params.sessionKey, resolvedCodexEpoch);
       }
 
       finished = true;
       if (heartbeat) clearInterval(heartbeat);
       await inFlightPatch;
       if (this.shuttingDown) return;
+      activeTurn.controller.signal.throwIfAborted();
 
       const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
       const { files: fileDirectives, cleanedText: textWithoutFiles } = extractFileDirectives(rawReply);
@@ -1253,7 +1348,7 @@ export class Orchestrator {
           }
         } else {
           const fallbackIds = await bot.sendMarkdownCard(params.chatId, formattedMarkdown, {
-            replyToMessageId: params.replyToMessageId,
+            replyToMessageId: activeTurn.replyToMessageId,
             footer,
             template: 'blue',
           });
@@ -1261,7 +1356,7 @@ export class Orchestrator {
         }
       } else {
         const newIds = await bot.sendMarkdownCard(params.chatId, formattedMarkdown, {
-          replyToMessageId: params.replyToMessageId,
+          replyToMessageId: activeTurn.replyToMessageId,
           footer,
           template: 'blue',
         });
@@ -1276,6 +1371,7 @@ export class Orchestrator {
         }
       }
       this.markSentMessageIds(sentIds);
+      if (activeTurn.controller.signal.aborted) return;
       await this.stateStore.recordMessageRoutes([...sentIds, ...(progressMsgId ? [progressMsgId] : [])], {
         sessionKey: params.sessionKey,
         targetBot: params.targetBot,
@@ -1284,6 +1380,7 @@ export class Orchestrator {
         codexEpoch: params.targetBot === 'codex' ? resolvedCodexEpoch : undefined,
       });
 
+      if (activeTurn.controller.signal.aborted) return;
       if (params.chatType === 'group' && bot.sendGroupAtNotice) {
         const noticeIds = await bot.sendGroupAtNotice(params.chatId, {
           atUsers: atDirectives.atUsers,
@@ -1297,10 +1394,11 @@ export class Orchestrator {
       }
 
       for (const fileItem of fileDirectives) {
+        if (activeTurn.controller.signal.aborted) return;
         const uploadRes = await bot.sendLocalFile(
           params.chatId,
           fileItem.path,
-          sentIds[0] ?? params.replyToMessageId,
+          sentIds[0] ?? activeTurn.replyToMessageId,
         );
         if (uploadRes.ok && uploadRes.messageId) {
           this.markSentMessageIds([uploadRes.messageId]);
@@ -1309,7 +1407,7 @@ export class Orchestrator {
             params.chatId,
             `⚠️ 附件发送失败（\`${path.basename(fileItem.path)}\`）：${uploadRes.error ?? '未知错误'}`,
             {
-              replyToMessageId: sentIds[0] ?? params.replyToMessageId,
+              replyToMessageId: sentIds[0] ?? activeTurn.replyToMessageId,
               template: 'orange',
             },
           );
@@ -1317,6 +1415,7 @@ export class Orchestrator {
         }
       }
 
+      if (activeTurn.controller.signal.aborted) return;
       await this.stateStore.appendMessage(params.sessionKey, {
         senderName: bot.displayName,
         senderRole: params.targetBot,
@@ -1324,6 +1423,7 @@ export class Orchestrator {
         timestamp: new Date().toISOString(),
       });
 
+      if (activeTurn.controller.signal.aborted) return;
       if (!this.disableRelay && params.chatType === 'group' && peerMention.targets.includes(peerBotId)) {
         const nextHop = params.hopCount + 1;
         if (nextHop > this.config.maxBotHops) {
@@ -1349,11 +1449,12 @@ export class Orchestrator {
           prompt: relayTask,
           senderName: bot.displayName,
           senderRole: params.targetBot,
-          replyToMessageId: sentIds[sentIds.length - 1] ?? params.replyToMessageId,
+          replyToMessageId: sentIds[sentIds.length - 1] ?? activeTurn.replyToMessageId,
           hopCount: nextHop,
         });
       }
     } catch (err) {
+      activeTurn.hasSubstantiveProgress = true;
       finished = true;
       if (heartbeat) clearInterval(heartbeat);
       await inFlightPatch;
@@ -1363,12 +1464,14 @@ export class Orchestrator {
       }
 
       const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
-      const msgText = err instanceof Error ? err.message : String(err);
+      const msgText = activeTurn.abortReason === 'user-stop'
+        ? '任务已被用户通过 /stop 中断。'
+        : err instanceof Error ? err.message : String(err);
       const lastToolEvent = toolEvents.at(-1);
       const lastStage = focusText || progressSteps?.find((step) => step.status === 'in_progress')?.title
         || (lastToolEvent ? (this.progressStyle === 'friendly' ? describeFriendlyAction(lastToolEvent) : lastToolEvent) : undefined)
         || statusLine || undefined;
-      const queuedAfter = Math.max(0, (this.pendingCounts.get(activeKey) ?? 1) - 1);
+      const queuedAfter = Math.max(0, (this.queues.get(activeKey)?.length ?? 1) - 1);
       const errCard = renderFriendlyErrorCard({
         style: this.progressStyle, botName: bot.displayName, rawError: msgText, elapsedSec,
         lastStage, chatType: params.chatType, queuedAfter,
@@ -1386,7 +1489,7 @@ export class Orchestrator {
 
       if (!patchedErr) {
         const sentIds = await bot.sendMarkdownCard(params.chatId, errCard.body, {
-          replyToMessageId: params.replyToMessageId,
+          replyToMessageId: activeTurn.replyToMessageId,
           footer: errCard.footer,
           template: errCard.template,
         });
@@ -1405,15 +1508,7 @@ export class Orchestrator {
         clearInterval(typingTimer);
         void bot.sendTyping?.(params.chatId, false).catch(() => undefined);
       }
-      this.activeTurns.delete(turnId);
-      const remaining = Math.max(0, (this.pendingCounts.get(activeKey) ?? 1) - 1);
-      if (remaining === 0) {
-        this.pendingCounts.delete(activeKey);
-        this.primarySenderByQueue.delete(activeKey);
-        if (params.ephemeralSession) this.queues.delete(activeKey);
-      } else {
-        this.pendingCounts.set(activeKey, remaining);
-      }
+      this.activeTurns.delete(activeKey);
       if (params.replyToMessageId && reactionId) {
         await bot.removeReaction(params.replyToMessageId, reactionId);
       }
@@ -1424,6 +1519,7 @@ export class Orchestrator {
     this.shuttingDown = true;
     const turns = [...this.activeTurns.values()];
     for (const turn of turns) {
+      turn.abortReason = 'shutdown';
       turn.controller.abort();
     }
 

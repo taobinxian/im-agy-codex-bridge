@@ -36,7 +36,7 @@ import {
   renderFriendlyErrorCard,
   renderFriendlyProgressBody,
 } from '../progress.js';
-import { AgyStreamAccumulator, buildAgyPrompt, type AgyRunInput } from '../runners/agy-runner.js';
+import { AgyRunner, AgyStreamAccumulator, buildAgyPrompt, type AgyRunInput } from '../runners/agy-runner.js';
 import { buildCodexSessionName, CodexRunner, isRecoverableCodexSessionError, type CodexRunInput } from '../runners/codex-runner.js';
 import { parsePsCpuTimeSeconds, runChildProcess, type RunnerProgress, type SpawnResult } from '../runners/process-utils.js';
 import { StateStore } from '../state.js';
@@ -608,12 +608,12 @@ test('shouldDispatchParallelWorker prioritizes relay and sender checks before pr
   assert.deepEqual(shouldDispatchParallelWorker({ ...different, prompt: '好' }), { parallel: true, reason: 'different-sender' });
   assert.deepEqual(shouldDispatchParallelWorker({ ...different, chatType: 'p2p', prompt: '好' }), serial);
   for (const prompt of ['继续 HTTPS://example.org', '[飞书图片]', '[钉钉语音]', '[Telegram文件]', '[视频]', '[企微附件]']) {
-    assert.deepEqual(shouldDispatchParallelWorker({ ...base, prompt }), { parallel: true, reason: 'url-or-media' });
+    assert.deepEqual(shouldDispatchParallelWorker({ ...base, prompt }), serial);
   }
   for (const prompt of ['继续', '选 A！', 'ok?', '随便问问', '刚才' + '文'.repeat(30), '选' + ' '.repeat(30) + '一', '文'.repeat(27) + ' ']) {
     assert.deepEqual(shouldDispatchParallelWorker({ ...base, prompt }), serial);
   }
-  assert.deepEqual(shouldDispatchParallelWorker({ ...base, prompt: '文'.repeat(28) }), { parallel: true, reason: 'independent-prompt' });
+  assert.deepEqual(shouldDispatchParallelWorker({ ...base, prompt: '文'.repeat(28) }), serial);
 });
 
 test('StateStore loads legacy state and persists only the 200 newest message routes', async (t) => {
@@ -652,10 +652,14 @@ function setupDispatch(t: TestContext, options: {
   dingTalk?: boolean;
   botId?: BotId;
   freshFinal?: boolean;
+  mergeInterruptWindowSec?: number;
+  rejectAbort?: boolean;
+  agyRunner?: AgyRunnerLike;
 } = {}) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-dispatch-'));
   const config = createTestConfig(tmpDir);
   const stateStore = new StateStore(config.stateFile, tmpDir);
+  config.mergeInterruptWindowSec = options.mergeInterruptWindowSec;
   const channel = options.dingTalk ? 'dingtalk' : 'feishu';
   if (options.dingTalk) {
     config.dingtalk = {
@@ -674,17 +678,20 @@ function setupDispatch(t: TestContext, options: {
   const runs: Array<{ input: AgyRunInput | CodexRunInput; release: () => void }> = [];
   const completed: string[] = [];
   t.mock.method(bot, 'removeReaction', async (id: string) => { completed.push(id); });
-  const block = (input: AgyRunInput | CodexRunInput) => new Promise<void>((release) => {
+  const block = (input: AgyRunInput | CodexRunInput) => new Promise<void>((release, reject) => {
     runs.push({ input, release });
-    input.signal?.addEventListener('abort', () => release(), { once: true });
+    input.signal?.addEventListener('abort', () => {
+      if (options.rejectAbort) reject(new Error('任务已被用户通过 /stop 中断。'));
+      else release();
+    }, { once: true });
   });
   const orchestrator = new Orchestrator({
-    config, stateStore, agyBot, codexBot,
+    config, stateStore, agyBot, codexBot, defaultBotId: botId,
     maxConcurrentRuns: options.maxConcurrentRuns,
     staleControlMaxAgeMs: options.staleControlMaxAgeMs,
     progressPatchIntervalMs: 1,
     finalNewMessageAfterSec: options.freshFinal ? 1 : 0,
-    agyRunner: {
+    agyRunner: options.agyRunner ?? {
       async run(input) {
         await block(input);
         return { replyText: '完成 ' + input.prompt, conversationId: input.conversationId ?? 'worker' };
@@ -718,8 +725,242 @@ function setupDispatch(t: TestContext, options: {
     runs[index].release();
     await waitForDispatch(() => completed.includes(messageId));
   };
-  return { send, start, finish, runs, completed, bot, session, stateStore };
+  return { send, start, finish, runs, completed, bot, session, stateStore, orchestrator };
 }
+
+test('related turns stay together across long prompts, media pairs and topic overlaps', () => {
+  const base = {
+    chatType: 'p2p', senderRole: 'user', activeSenderKey: 'A', incomingSenderKey: 'A',
+    activePrompt: '分析梅钢洛神板市场机会和销售渠道', elapsedMs: 60_000,
+  } as const;
+  const unrelated = '请整理本周数据库慢查询日志，按耗时降序列出前十条语句并分别给出索引优化建议';
+  const check = (prompt: string, elapsedMs = 60_000, activePrompt: string = base.activePrompt) =>
+    shouldDispatchParallelWorker({ ...base, prompt, activePrompt, elapsedMs });
+  for (const text of ['洛神板', '用图片发出来', '国外同类', '还要', '顺带', '这份', '突出', '能不能']) {
+    assert.equal(check(text + unrelated).parallel, false, text);
+  }
+  assert.equal(check('Kubernetes ' + unrelated, 60_000, '排查 kubernetes 部署').parallel, false);
+  for (const media of ['[飞书文件]', '[钉钉图片]', 'https://example.org']) {
+    assert.equal(check(media + unrelated, 30_000).parallel, false);
+    assert.equal(check(unrelated, 30_000, media).parallel, false);
+    assert.equal(check(media + unrelated, 60_000, '请阅读宣传册').parallel, false);
+  }
+  assert.equal(check(unrelated, 15_000).parallel, false);
+  assert.equal(check(unrelated, 20_000).parallel, false);
+  assert.equal(check(unrelated.slice(0, 34)).parallel, false);
+  assert.deepEqual(check(unrelated.slice(0, 35), 20_001), { parallel: true, reason: 'independent-prompt' });
+  assert.equal(check('另开一个，继续分析洛神板', 1).parallel, true);
+});
+
+test('loadConfig supports a default, custom or disabled merge interrupt window', () => {
+  const previous = process.env.MERGE_INTERRUPT_WINDOW_SEC;
+  try {
+    const read = () => loadConfig({ requireBothApps: false, envFile: '/nonexistent/.env' }).mergeInterruptWindowSec;
+    delete process.env.MERGE_INTERRUPT_WINDOW_SEC;
+    assert.equal(read(), 15);
+    process.env.MERGE_INTERRUPT_WINDOW_SEC = '0';
+    assert.equal(read(), 0);
+    process.env.MERGE_INTERRUPT_WINDOW_SEC = '4';
+    assert.equal(read(), 4);
+  } finally {
+    if (previous === undefined) delete process.env.MERGE_INTERRUPT_WINDOW_SEC;
+    else process.env.MERGE_INTERRUPT_WINDOW_SEC = previous;
+  }
+});
+
+const mention = (openId: string) => ({ key: openId, openId, name: openId });
+
+for (const dingTalk of [false, true]) {
+  test('early merge restarts silently on one ' + (dingTalk ? 'DingTalk stream' : 'Feishu card'), async (t) => {
+    const { start, send, runs, bot, finish } = setupDispatch(t, { dingTalk, rejectAbort: dingTalk });
+    const first = await start('a', '分析洛神板宣传册', { mentions: [mention('A')] });
+    first.onProgress?.({ focus: '整理需求', partialText: '  ' });
+    await waitForDispatch(() => bot.patches.length > 0);
+    const prior = bot.patches.at(-1)!.markdown;
+    const next = await start('b', '[飞书文件] /tmp/brochure.pdf', { mentions: [mention('A'), mention('B')] }) as AgyRunInput;
+    assert.ok(first.signal?.aborted);
+    assert.equal(next.conversationId, 'primary');
+    assert.match(next.prompt, /分析洛神板宣传册.*刚启动.*一并处理.*brochure.pdf/s);
+    assert.deepEqual(next.inboundMentionUserIds, ['A', 'B']);
+    const merged = bot.patches.at(-1)!.markdown;
+    assert.match(merged, /📎 已合并后续补充内容/);
+    if (dingTalk) assert.ok(merged.startsWith(prior));
+    next.onProgress?.({ toolEvent: 'read_file' });
+    await waitForDispatch(() => bot.patches.at(-1)!.markdown !== merged);
+    if (dingTalk) assert.ok(bot.patches.at(-1)!.markdown.startsWith(merged));
+    await finish(1, 'a');
+    assert.equal(runs.length, 2);
+    assert.equal(bot.sent.length, 1);
+    assert.ok(bot.patches.every((p) => p.messageId === bot.sent[0].id && !/任务已按你的指令取消|执行失败/.test(p.markdown)));
+    assert.equal(bot.patches.filter((p) => p.opts?.template === 'blue').length, 1);
+    await send('status', '/status');
+    assert.match(bot.sent.at(-1)!.text, /Antigravity.*空闲（排队 0）/);
+  });
+}
+
+for (const botId of ['agy', 'codex'] as const) {
+  test('substantive progress preserves one pending follow-up in the same ' + botId + ' session', async (t) => {
+    const { start, send, runs, bot, finish } = setupDispatch(t, { botId });
+    const first = await start('a', '分析洛神板');
+    first.onProgress?.(botId === 'agy' ? { toolEvent: 'read_file' } : { partialText: '正文' });
+    await send('b', '补充海外案例', { mentions: [mention('B')] });
+    await send('c', '用图片发出来', { mentions: [mention('C')] });
+    assert.equal(first.signal?.aborted, false);
+    assert.equal(runs.length, 1);
+    assert.match(bot.sent[1].text, /已合并接入当前同一会话/);
+    assert.match(bot.sent[2].text, /已将补充内容合并到排队中的同一任务/);
+    await send('s', '/status');
+    assert.match(bot.sent.at(-1)!.text, /运行中（排队 2）/);
+    await finish(0, 'a');
+    await waitForDispatch(() => runs.length === 2);
+    const next = runs[1].input;
+    assert.equal(next.prompt, '补充海外案例\n\n[用户追加补充]\n用图片发出来');
+    assert.deepEqual(next.inboundMentionUserIds, ['B', 'C']);
+    if ('sessionKey' in next) {
+      assert.equal(next.sessionKey, 'room');
+      assert.equal(next.epoch, 5);
+    } else assert.equal(next.conversationId, 'primary');
+    await finish(1, 'c');
+    await send('done', '/status');
+    assert.match(bot.sent.at(-1)!.text, /空闲（排队 0）.*\n.*空闲（排队 0）/);
+    assert.equal(runs.length, 2);
+  });
+}
+
+test('an early merge resumes the conversation ID emitted by a fresh Agy child before abort', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-merge-agy-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const config = createTestConfig(tmpDir);
+  config.agyBin = path.join(tmpDir, 'fake-agy');
+  fs.writeFileSync(config.agyBin, [
+    '#!/bin/sh',
+    'case " $* " in',
+    '  *" --conversation fresh "*) echo \'{"response":"已续接"}\' ;;',
+    '  *) echo \'{"conversation_id":"fresh","event":"step_update","step_update":{"step_type":"tool","state":"ACTIVE","tool_name":"update_focus","tool_info":{"parameters":{"focus":"整理需求"}}}}\'; exec sleep 5 ;;',
+    'esac',
+  ].join('\n'), { mode: 0o755 });
+  const { session, send, bot, completed } = setupDispatch(t, { agyRunner: new AgyRunner(config) });
+  session.agyConversationId = undefined;
+  await send('a', '市场调研');
+  await waitForDispatch(() => bot.patches.some((p) => p.markdown.includes('整理需求')));
+  await send('b', '补充国外产品');
+  await waitForDispatch(() => completed.includes('a'));
+  assert.equal(session.agyConversationId, 'fresh');
+  assert.equal(bot.patches.at(-1)?.markdown, '已续接');
+  assert.equal(bot.sent.length, 1);
+});
+
+test('a late long related follow-up waits while an unrelated long prompt runs independently', async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const { start, send, runs, finish } = setupDispatch(t);
+  const first = await start('a', '分析梅钢洛神板');
+  now += 35_000;
+  const prompt = '调研洛神板在日韩市场的落地项目，按住宅、医院、学校和公共建筑分别列出真实案例';
+  await send('b', prompt);
+  assert.equal(first.signal?.aborted, false);
+  assert.equal(runs.length, 1);
+  now += 35_000;
+  const other = await start('c', '请整理本周数据库慢查询日志，按耗时降序列出前十条语句并分别给出索引优化建议') as AgyRunInput;
+  assert.equal(other.conversationId, undefined);
+  await finish(1, 'c');
+  await finish(0, 'a');
+  await waitForDispatch(() => runs.length === 3);
+  assert.equal(runs[2].input.prompt, prompt);
+  assert.equal((runs[2].input as AgyRunInput).conversationId, 'primary');
+  await finish(2, 'b');
+});
+
+test('/reset discards queued supplements and prevents an old result restoring the session', async (t) => {
+  const { start, send, session, runs, completed, bot } = setupDispatch(t);
+  const first = await start('a', '分析宣传册');
+  first.onProgress?.({ toolEvent: 'read_file' });
+  await send('b', '补充图片');
+  await send('c', '同时注明来源');
+  await send('reset', '/reset');
+  await waitForDispatch(() => completed.includes('a'));
+  assert.ok(first.signal?.aborted);
+  assert.equal(session.agyConversationId, undefined);
+  assert.equal(session.recentMessages.length, 0);
+  assert.equal(runs.length, 1);
+  await send('s', '/status');
+  assert.match(bot.sent.at(-1)!.text, /Antigravity.*空闲（排队 0）/);
+});
+
+test('/stop while the merge notice is in flight cancels the restart exactly once', async (t) => {
+  const { start, send, runs, completed, bot } = setupDispatch(t);
+  const patch = bot.updateMarkdownCard.bind(bot);
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  t.mock.method(bot, 'updateMarkdownCard', async (...args: Parameters<typeof patch>) => {
+    const result = await patch(...args);
+    if (args[1].includes('📎')) await blocked;
+    return result;
+  });
+  await start('a', '分析宣传册');
+  await send('b', '补充内容');
+  await waitForDispatch(() => bot.patches.length > 0);
+  await send('stop', '/stop');
+  release();
+  await waitForDispatch(() => completed.includes('a'));
+  assert.equal(runs.length, 1);
+  assert.equal(bot.patches.filter((p) => p.markdown.includes('任务已按你的指令取消')).length, 1);
+  await send('s', '/status');
+  assert.match(bot.sent.at(-1)!.text, /Antigravity.*空闲（排队 0）/);
+});
+
+test('/reset during the final card edit cannot repopulate cleared history', async (t) => {
+  const { start, send, session, runs, completed, bot } = setupDispatch(t);
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  const patch = bot.updateMarkdownCard.bind(bot);
+  t.mock.method(bot, 'updateMarkdownCard', async (...args: Parameters<typeof patch>) => {
+    const result = await patch(...args);
+    if (args[2]?.template === 'blue') await blocked;
+    return result;
+  });
+  await start('a', '调研产品');
+  runs[0].release();
+  await waitForDispatch(() => bot.patches.some((p) => p.opts?.template === 'blue'));
+  await send('reset', '/reset');
+  release();
+  await waitForDispatch(() => completed.includes('a'));
+  assert.deepEqual(session.recentMessages, []);
+  assert.equal(session.agyConversationId, undefined);
+});
+
+test('shutdown aborts a merged Codex turn without running waiting supplements or posting cancellation errors', async (t) => {
+  const { start, send, runs, completed, bot, orchestrator } = setupDispatch(t, { botId: 'codex' });
+  const first = await start('a', '分析报表') as CodexRunInput;
+  const next = await start('b', '加上销售趋势') as CodexRunInput;
+  assert.equal(next.sessionKey, first.sessionKey);
+  assert.equal(next.epoch, first.epoch);
+  next.onProgress?.({ toolEvent: 'read_file' });
+  await send('c', '还要上月数据');
+  await send('d', '补充链接');
+  await orchestrator.shutdown('即将重启');
+  await waitForDispatch(() => completed.includes('a'));
+  assert.equal(runs.length, 2);
+  assert.ok(first.signal?.aborted && next.signal?.aborted);
+  assert.equal(bot.patches.filter((p) => p.markdown.includes('即将重启')).length, 1);
+  assert.ok(!bot.patches.some((p) => /任务已按你的指令取消|执行异常/.test(p.markdown)));
+});
+
+test('a pending supplement retains the original topic even if its own text only gives formatting', async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const { start, send, runs, finish } = setupDispatch(t);
+  const first = await start('a', '分析梅钢洛神板市场');
+  first.onProgress?.({ toolEvent: 'read_file' });
+  await send('b', '做一张图');
+  now += 40_000;
+  const detail = '调研洛神板在日韩市场的落地项目，按住宅、医院、学校和公共建筑分别列出真实案例';
+  await send('c', detail);
+  await finish(0, 'a');
+  await waitForDispatch(() => runs.length === 2);
+  assert.equal(runs[1].input.prompt, '做一张图\n\n[用户追加补充]\n' + detail);
+  await finish(1, 'c');
+});
 
 test('Orchestrator lets a second group sender finish a short task without changing the primary conversation', async (t) => {
   const { start, finish, session, completed, bot } = setupDispatch(t);
@@ -734,10 +975,10 @@ test('Orchestrator lets a second group sender finish a short task without changi
   await finish(0, 'a');
 });
 
-test('Orchestrator runs a same-sender URL immediately and resumes its quoted reply while the primary is busy', async (t) => {
+test('Orchestrator runs an explicitly independent URL immediately and resumes its quoted reply while the primary is busy', async (t) => {
   const { start, send, finish, completed, bot, session, stateStore, runs } = setupDispatch(t, { freshFinal: true });
   await start('a', '主任务');
-  const worker = await start('b', 'https://example.org') as AgyRunInput;
+  const worker = await start('b', '另开一个 https://example.org') as AgyRunInput;
   assert.equal(worker.conversationId, undefined);
   const progress = bot.sent.find((m) => m.replyTo === 'b')!;
   assert.match(progress.text, /已为你开启独立会话并行处理/);
@@ -758,11 +999,11 @@ test('Orchestrator runs a same-sender URL immediately and resumes its quoted rep
   await finish(0, 'a');
 });
 
-test('Orchestrator serializes a continuation on the primary queue', async (t) => {
-  const { start, send, finish, runs, bot } = setupDispatch(t);
+test('Orchestrator serializes a continuation when early restart is disabled', async (t) => {
+  const { start, send, finish, runs, bot } = setupDispatch(t, { mergeInterruptWindowSec: 0 });
   await start('a', '主任务');
   await send('b', '继续');
-  assert.match(bot.sent.find((m) => m.replyTo === 'b')!.text, /前面有 \*\*1 个任务正在处理\*\*/);
+  assert.match(bot.sent.find((m) => m.replyTo === 'b')!.text, /已合并接入当前同一会话/);
   assert.equal(runs.length, 1);
   await finish(0, 'a');
   await waitForDispatch(() => runs.length === 2);
@@ -773,23 +1014,23 @@ test('Orchestrator serializes a continuation on the primary queue', async (t) =>
 test('Orchestrator queues excess independent tasks and reuses freed worker capacity', async (t) => {
   const { start, send, finish, runs, bot } = setupDispatch(t, { maxConcurrentRuns: 2 });
   await start('a', '主任务');
-  await start('b', '[图片]');
-  await send('c', 'https://example.org');
+  await start('b', '独立任务 [图片]');
+  await send('c', '并行处理 https://example.org');
   assert.equal(runs.length, 2);
   assert.match(bot.sent.find((m) => m.replyTo === 'c')!.text, /已达并行上限 2/);
   await finish(1, 'b');
-  await start('d', '[文件]');
+  await start('d', '换个话题 [文件]');
   await finish(2, 'd');
   await finish(0, 'a');
   await waitForDispatch(() => runs.length === 4);
-  assert.equal(runs[3].input.prompt, 'https://example.org');
+  assert.equal(runs[3].input.prompt, '并行处理 https://example.org');
   await finish(3, 'c');
 });
 
 test('Orchestrator restores a quoted Codex worker key and recovered epoch without touching the primary epoch', async (t) => {
   const { start, finish, session, bot } = setupDispatch(t, { botId: 'codex' });
   await start('a', '主任务');
-  const worker = await start('b', '[文件]') as CodexRunInput;
+  const worker = await start('b', '[文件]', { senderUserId: 'B' }) as CodexRunInput;
   assert.match(worker.sessionKey, /^room::worker::/);
   assert.equal(worker.epoch, 1);
   await finish(1, 'b');
@@ -806,7 +1047,7 @@ test('Orchestrator restores a quoted Codex worker key and recovered epoch withou
 test('Orchestrator /status summarizes both runs and /stop aborts both within the session', async (t) => {
   const { start, send, finish, bot, completed } = setupDispatch(t);
   const first = await start('a', '主任务');
-  const second = await start('b', '[文件]');
+  const second = await start('b', '[文件]', { senderUserId: 'B' });
   const other = await start('other', '其他群', { chatId: 'other' });
   await send('status', '/status');
   const status = bot.sent.find((m) => m.replyTo === 'status')!.text;
@@ -866,7 +1107,7 @@ test('Orchestrator deduplicates /stop across bots for 24 hours even without a cr
 test('DingTalk parallel worker progress appends strictly to its own initial header', async (t) => {
   const { start, finish, bot } = setupDispatch(t, { dingTalk: true });
   await start('a', '主任务');
-  const worker = await start('b', '[钉钉图片]');
+  const worker = await start('b', '新开会话 [钉钉图片]');
   const card = bot.sent.find((m) => m.replyTo === 'b')!;
   const header = '> ✨ **已收到，已为你开启独立会话并行处理中** · 发送 `/stop` 可随时取消';
   assert.equal(card.text, header);
@@ -1463,6 +1704,9 @@ test('loadConfig validates Feishu-only, Telegram-only, dual-channel, and rejects
     'TELEGRAM_AGY_BOT_TOKEN',
     'TELEGRAM_CODEX_BOT_TOKEN',
     'TELEGRAM_PROXY_URL',
+    'DINGTALK_AGY_CLIENT_ID', 'DINGTALK_AGY_CLIENT_SECRET', 'DINGTALK_CODEX_CLIENT_ID', 'DINGTALK_CODEX_CLIENT_SECRET',
+    'WECOM_AGY_BOT_ID', 'WECOM_AGY_BOT_SECRET', 'WECOM_CODEX_BOT_ID', 'WECOM_CODEX_BOT_SECRET',
+    'WEIXIN_ENABLED',
     'PROGRESS_STYLE',
   ] as const;
   const saved = new Map<string, string | undefined>(keys.map((k) => [k, process.env[k]]));
@@ -1470,6 +1714,7 @@ test('loadConfig validates Feishu-only, Telegram-only, dual-channel, and rejects
   try {
     for (const k of keys) delete process.env[k];
 
+    process.env.WEIXIN_ENABLED = 'false';
     assert.throws(() => loadConfig({ requireBothApps: true, envFile: '/nonexistent/.env' }), /No messaging channel/);
 
     process.env.TELEGRAM_AGY_BOT_TOKEN = '111:AAA';
@@ -1677,9 +1922,10 @@ test('Orchestrator sends fresh error cards for long turns and finalizes short an
       const orchestrator = new Orchestrator({
         config, stateStore, agyBot, codexBot: new MockBotMessenger('codex', 'ou_codex_bot', 'Codex', scenario.channel),
         finalNewMessageAfterSec: scenario.threshold,
+        maxConcurrentRuns: 1,
         agyRunner: {
           async run(input) {
-            if (input.prompt === '排队任务') return { replyText: '排队任务完成' };
+            if (input.prompt === '独立任务：排队任务') return { replyText: '排队任务完成' };
             input.onProgress?.({ focus: '核对订单', steps: [{ title: '准备数据', status: 'in_progress' }] });
             start();
             await released;
@@ -1696,7 +1942,7 @@ test('Orchestrator sends fresh error cards for long turns and finalizes short an
         await orchestrator.handleIncomingMessage(message);
         await started;
         if (queued) {
-          await orchestrator.handleIncomingMessage({ ...message, messageId: 'user_queued', text: '排队任务' });
+          await orchestrator.handleIncomingMessage({ ...message, messageId: 'user_queued', text: '独立任务：排队任务' });
         }
       } finally {
         release();
@@ -2220,6 +2466,7 @@ test('Orchestrator shows friendly progress and queue notices by default', async 
       agyRunner,
       codexRunner,
       progressPatchIntervalMs: 500,
+      maxConcurrentRuns: 1,
     });
 
     const message: IncomingMessage = {
@@ -2239,7 +2486,7 @@ test('Orchestrator shows friendly progress and queue notices by default', async 
     await flushMicrotasks(10);
 
     for (let i = 2; i <= 4; i += 1) {
-      await orchestrator.handleIncomingMessage({ ...message, messageId: `om_q_${i}`, text: `后续任务 ${i}` });
+      await orchestrator.handleIncomingMessage({ ...message, messageId: `om_q_${i}`, text: `独立任务 ${i}` });
     }
 
     const livePatch = agyBot.patches[0];
@@ -2296,6 +2543,7 @@ test('Orchestrator shows the active step and then the concrete focus in live car
       },
     },
     progressPatchIntervalMs: 500,
+    maxConcurrentRuns: 1,
   });
   const message: IncomingMessage = {
     botId: 'agy', messageId: 'om_steps_1', chatId: 'oc_chat_steps', chatType: 'p2p',
@@ -2316,14 +2564,14 @@ test('Orchestrator shows the active step and then the concrete focus in live car
 
     emitTool('view_file', { Path: '/tmp/orders.csv' });
     emitTool('update_steps', { steps });
-    await orchestrator.handleIncomingMessage({ ...message, messageId: 'om_steps_2', text: '接着核对上月订单' });
+    await orchestrator.handleIncomingMessage({ ...message, messageId: 'om_steps_2', text: '独立任务：核对上月订单' });
     await flushMicrotasks(10);
     const stepBody = agyBot.patches.at(-1)?.markdown;
     assert.equal(stepBody, '⏳ 当前正在：**核对金额**\n\n**任务进度**\n- ✅ 收集订单\n- 🔄 核对金额');
     assert.match(agyBot.sent.find((m) => m.replyTo === 'om_steps_2')?.text ?? '', /当前任务进展：.*核对金额/);
 
     emitTool('update_focus', { focus: '正在核对上周的订单金额' });
-    await orchestrator.handleIncomingMessage({ ...message, messageId: 'om_steps_3', text: '汇总差异' });
+    await orchestrator.handleIncomingMessage({ ...message, messageId: 'om_steps_3', text: '独立任务：汇总差异' });
     await flushMicrotasks(10);
     const focusBody = agyBot.patches.at(-1)?.markdown;
     assert.equal(focusBody, stepBody?.replace('**核对金额**', '**正在核对上周的订单金额**'));

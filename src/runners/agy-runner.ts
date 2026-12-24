@@ -320,6 +320,12 @@ function buildAgyTimeoutError(timeoutKind: 'idle' | 'wall' | undefined, config: 
   return `Antigravity 执行超时（总耗时超过 ${config.taskTimeoutSec}s 上限）。`;
 }
 
+export class AgyRunAbortedError extends Error {
+  constructor(readonly conversationId?: string) {
+    super('任务已被用户通过 /stop 中断。');
+  }
+}
+
 export class AgyRunner {
   private readonly config: AppConfig;
 
@@ -338,7 +344,7 @@ export class AgyRunner {
       input.onProgress,
     );
     if (firstAttempt.aborted) {
-      throw new Error('任务已被用户通过 /stop 中断。');
+      throw new AgyRunAbortedError(firstAttempt.conversationId);
     }
     if (firstAttempt.timedOut) {
       throw new Error(buildAgyTimeoutError(firstAttempt.timeoutKind, this.config));
@@ -365,7 +371,7 @@ export class AgyRunner {
         input.onProgress,
       );
       if (retry.aborted) {
-        throw new Error('任务已被用户通过 /stop 中断。');
+        throw new AgyRunAbortedError(retry.conversationId);
       }
       if (retry.timedOut) {
         throw new Error(buildAgyTimeoutError(retry.timeoutKind, this.config));
@@ -436,6 +442,7 @@ export class AgyRunner {
       return {
         ok: false,
         aborted: res.aborted,
+        conversationId: acc.resolvedConvId,
         timedOut: res.timedOut,
         timeoutKind: res.timeoutKind,
         replyText: '',
