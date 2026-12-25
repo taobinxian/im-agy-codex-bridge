@@ -730,6 +730,62 @@ function setupDispatch(t: TestContext, options: {
   return { send, start, finish, runs, completed, bot, session, stateStore, orchestrator };
 }
 
+function assertSenderMention(markdown: string, openId: string): void {
+  const tag = `<at id="${openId}"></at>`;
+  assert.ok(markdown.startsWith(tag + '\n'), markdown);
+  assert.equal(markdown.indexOf(tag, 1), -1, markdown);
+}
+
+test('Feishu group replies include the sender only on the first chunk and keep the original history', async (t) => {
+  const { start, finish, bot, session } = setupDispatch(t);
+  Object.assign(bot, { maxChunkChars: 256 });
+  const prompt = '文'.repeat(240);
+  await start('a', prompt, { senderOpenId: ' ou_sender ' });
+  await finish(0, 'a');
+
+  const first = bot.patches.at(-1)!;
+  assert.equal(first.messageId, bot.sent[0].id);
+  assertSenderMention(first.markdown, 'ou_sender');
+  assert.ok(first.markdown.length <= 256);
+  assert.equal(bot.sent.length, 2);
+  assert.doesNotMatch(bot.sent[1].text, /<at id=/);
+  assert.equal(first.markdown + bot.sent[1].text, '<at id="ou_sender"></at>\n完成 ' + prompt);
+  assert.equal(session.recentMessages.at(-1)?.text, '完成 ' + prompt);
+});
+
+test('Feishu keeps an existing sender mention on a fresh final card without duplicating it', async (t) => {
+  const replyText = '<at id="ou_sender"></at>\n已处理';
+  const { send, completed, bot } = setupDispatch(t, {
+    freshFinal: true, agyRunner: { async run() { return { replyText }; } },
+  });
+  await send('a', '处理', { senderOpenId: 'ou_sender' });
+  await waitForDispatch(() => completed.includes('a'));
+  assert.equal(bot.sent[1].text, replyText);
+});
+
+test('Feishu queue and merge notices mention the waiting sender', async (t) => {
+  const { start, send, finish, bot, runs } = setupDispatch(t, { maxConcurrentRuns: 1 });
+  await start('a', '主任务', { senderOpenId: 'ou_a' });
+  const sender = { senderUserId: 'B', senderOpenId: 'ou_b' };
+  await send('b', '第二个任务', sender);
+  await send('c', '补充说明', sender);
+  assert.match(bot.sent[1].text, /已为你排队/);
+  assert.match(bot.sent[2].text, /已将补充内容合并/);
+  for (const notice of bot.sent.slice(1)) assertSenderMention(notice.text, 'ou_b');
+  await finish(0, 'a');
+  await waitForDispatch(() => runs.length === 2);
+  await finish(1, 'c');
+  assertSenderMention(bot.patches.at(-1)!.markdown, 'ou_b');
+});
+
+test('Feishu skips blank sender open IDs even when a user ID is available', async (t) => {
+  const { start, finish, bot } = setupDispatch(t);
+  await start('a', '检查', { senderOpenId: '  ' });
+  await finish(0, 'a');
+  assert.doesNotMatch(bot.sent[0].text, /<at id=/);
+  assert.equal(bot.patches.at(-1)?.markdown, '完成 检查');
+});
+
 test('same-sender parallelism requires an explicit prefix by default, regardless of age or content', () => {
   const base = {
     chatType: 'p2p', senderRole: 'user', activeSenderKey: 'A', incomingSenderKey: 'A',
@@ -863,7 +919,10 @@ for (const dingTalk of [false, true]) {
     first.onProgress?.({ focus: '整理需求', partialText: '  ' });
     await waitForDispatch(() => bot.patches.length > 0);
     const prior = bot.patches.at(-1)!.markdown;
-    const next = await start('b', '[飞书文件] /tmp/brochure.pdf', { mentions: [mention('A'), mention('B')] }) as AgyRunInput;
+    const beforeMerge = bot.patches.length;
+    const next = await start('b', '[飞书文件] /tmp/brochure.pdf', {
+      senderOpenId: 'ou_sender', mentions: [mention('A'), mention('B')],
+    }) as AgyRunInput;
     assert.ok(first.signal?.aborted);
     assert.equal(next.conversationId, 'primary');
     assert.match(next.prompt, /分析洛神板宣传册.*刚启动.*一并处理.*brochure.pdf/s);
@@ -879,6 +938,10 @@ for (const dingTalk of [false, true]) {
     assert.equal(bot.sent.length, 1);
     assert.ok(bot.patches.every((p) => p.messageId === bot.sent[0].id && !/任务已按你的指令取消|执行失败/.test(p.markdown)));
     assert.equal(bot.patches.filter((p) => p.opts?.template === 'blue').length, 1);
+    for (const patch of bot.patches.slice(beforeMerge)) {
+      if (dingTalk) assert.doesNotMatch(patch.markdown, /<at id=/);
+      else assertSenderMention(patch.markdown, 'ou_sender');
+    }
     await send('status', '/status');
     assert.match(bot.sent.at(-1)!.text, /Antigravity.*空闲（排队 0）/);
   });
@@ -1051,13 +1114,14 @@ test('a pending supplement retains the original topic even if its own text only 
 test('Orchestrator lets a second group sender finish a short task without changing the primary conversation', async (t) => {
   const { start, finish, session, completed, bot } = setupDispatch(t);
   assert.equal((await start('a', '主任务') as AgyRunInput).conversationId, 'primary');
-  const worker = await start('b', '好', { senderUserId: 'B' }) as AgyRunInput;
+  const worker = await start('b', '好', { senderUserId: 'B', senderOpenId: 'ou_b' }) as AgyRunInput;
   assert.equal(worker.conversationId, undefined);
   await finish(1, 'b');
   assert.deepEqual(completed, ['b']);
   assert.equal(session.agyConversationId, 'primary');
-  const card = bot.sent.find((m) => m.replyTo === 'b');
-  assert.ok(bot.patches.some((p) => p.messageId === card?.id && p.markdown === '完成 好'));
+  const card = bot.sent.find((m) => m.replyTo === 'b')!;
+  assertSenderMention(card.text, 'ou_b');
+  assert.ok(bot.patches.some((p) => p.messageId === card.id && p.markdown === '<at id="ou_b"></at>\n完成 好'));
   await finish(0, 'a');
 });
 
@@ -1254,6 +1318,7 @@ test('Orchestrator streams progress patches, uploads [SEND_FILE], relays @Codex 
 
     let agyRuns = 0;
     let codexRuns = 0;
+    let relayPrompt = '';
 
     const agyRunner: AgyRunnerLike = {
       async run(input) {
@@ -1270,6 +1335,7 @@ test('Orchestrator streams progress patches, uploads [SEND_FILE], relays @Codex 
     const codexRunner: CodexRunnerLike = {
       async run(input) {
         codexRuns += 1;
+        relayPrompt = input.prompt;
         input.onProgress?.({ partialText: '执行完成' });
         return {
           replyText: `完成第 ${codexRuns} 次任务，请 @Antigravity 验收`,
@@ -1311,7 +1377,11 @@ test('Orchestrator streams progress patches, uploads [SEND_FILE], relays @Codex 
 
     assert.equal(agyRuns, 2);
     assert.equal(codexRuns, 1);
+    assert.equal(relayPrompt, '请 执行第 1 次任务');
 
+    assertSenderMention(agyBot.patches.find((p) => p.opts?.template === 'blue')!.markdown, 'ou_human_1');
+    for (const sent of codexBot.sent) assert.doesNotMatch(sent.text, /ou_human_1/);
+    for (const patch of codexBot.patches) assert.doesNotMatch(patch.markdown, /ou_human_1/);
     assert.ok(agyBot.patches.some((p) => p.markdown.includes('<at id="ou_codex_bot"></at>')));
     assert.ok(codexBot.patches.some((p) => p.markdown.includes('<at id="ou_agy_bot"></at>')));
     assert.equal(agyBot.uploadedFiles.length, 2);
@@ -1525,6 +1595,8 @@ test('Orchestrator does not relay @Codex inside 1-on-1 p2p DM chats', async () =
     await orchestrator.handleIncomingMessage(p2pMsg);
     await flushMicrotasks();
 
+    assert.doesNotMatch(agyBot.sent[0].text, /<at id=/);
+    assert.doesNotMatch(agyBot.patches.at(-1)!.markdown, /ou_human_1/);
     assert.equal(codexRuns, 0);
     assert.equal(codexBot.sent.length, 0);
   } finally {
@@ -1898,7 +1970,9 @@ test('Orchestrator caps intermediate patches and falls back to sendMarkdownCard 
       /^⏳ 已进入后台持续处理（当前已用时 \d+秒）· 暂停本卡实时刷新，完成后将发新消息通知 · 发送 `\/stop` 可取消$/);
     // Initial progress card + fallback new final card = 2 sent messages
     assert.equal(agyBot.sent.length, 2);
-    assert.equal(agyBot.sent[0].text, '⏳ 已收到，正在思考和准备处理...');
+    assert.equal(agyBot.sent[0].text, '<at id="ou_human_1"></at>\n⏳ 已收到，正在思考和准备处理...');
+    for (const patch of agyBot.patches) assertSenderMention(patch.markdown, 'ou_human_1');
+    assertSenderMention(agyBot.sent[1].text, 'ou_human_1');
     assert.equal(agyBot.sent[0].footer, '⏱️ 已用时 0秒 · 发送 `/stop` 可取消');
     assert.ok(agyBot.sent[1].text.includes('最终完整答复内容'));
     assert.equal(agyBot.sent[1].replyTo, 'om_patch_fb_1');
@@ -1947,7 +2021,7 @@ test('Orchestrator sends a fresh final notification card when elapsed >= finalNe
       botId: 'agy',
       messageId: 'om_fresh_1',
       chatId: 'oc_chat_fresh',
-      chatType: 'p2p',
+      chatType: 'group',
       senderType: 'user',
       senderOpenId: 'ou_human_1',
       senderUnionId: 'on_human_1',
@@ -1959,9 +2033,10 @@ test('Orchestrator sends a fresh final notification card when elapsed >= finalNe
     await flushMicrotasks();
 
     assert.equal(agyBot.sent.length, 2);
-    assert.ok(agyBot.sent[1].text.includes('长任务最终结论'));
+    assert.equal(agyBot.sent[1].text, '<at id="ou_human_1"></at>\n长任务最终结论');
     assert.match(agyBot.sent[1].footer ?? '', /^✅ 完成 · 用时 \d+秒$/);
     const archivedProgress = agyBot.patches.find((p) => p.markdown.includes('完整结果已发送至下方新消息'));
+    assertSenderMention(archivedProgress!.markdown, 'ou_human_1');
     assert.match(archivedProgress?.opts?.footer ?? '', /^⏱️ 用时 \d+秒$/);
   } finally {
     await stateStore.save();
@@ -2042,6 +2117,8 @@ test('Orchestrator sends fresh error cards for long turns and finalizes short an
       assert.equal(Boolean(patched), !scenario.fresh || 'patchFails' in scenario);
       if (fresh) assert.equal(fresh.replyTo, 'user_failure');
       const body = fresh?.text ?? patched?.markdown ?? '';
+      if (scenario.channel === 'feishu') assertSenderMention(body, 'human');
+      else assert.doesNotMatch(body, /<at id=/);
       assert.match(body, /中止前停在：核对订单/);
       assert.match(body, /回复 `@Antigravity 继续`/);
       assert.equal(body.includes('队列里还有 **1** 条待处理消息'), queued);
@@ -2052,7 +2129,7 @@ test('Orchestrator sends fresh error cards for long turns and finalizes short an
       const archive = agyBot.patches.find((p) => p.messageId === initialId && p.markdown.includes('详细原因与恢复建议'));
       assert.equal(Boolean(archive), scenario.fresh && !('patchFails' in scenario));
       if (archive) {
-        assert.equal(archive.markdown, '⚠️ 本次任务已中止，详细原因与恢复建议见下方新消息。');
+        assert.equal(archive.markdown, '<at id="human"></at>\n⚠️ 本次任务已中止，详细原因与恢复建议见下方新消息。');
         assert.deepEqual(archive.opts, { footer, template: 'orange' });
       }
     });
@@ -2292,7 +2369,7 @@ test('Orchestrator rotates to a fresh progress card when maxProgressPatches is r
       botId: 'agy',
       messageId: 'om_rot_1',
       chatId: 'oc_chat_rot',
-      chatType: 'p2p',
+      chatType: 'group',
       senderType: 'user',
       senderOpenId: 'ou_human_1',
       senderUnionId: 'on_human_1',
@@ -2305,6 +2382,8 @@ test('Orchestrator rotates to a fresh progress card when maxProgressPatches is r
 
     // Initial progress card + at least 1 rotated progress card
     assert.ok(agyBot.sent.length >= 2);
+    for (const card of agyBot.sent) assertSenderMention(card.text, 'ou_human_1');
+    for (const patch of agyBot.patches) assertSenderMention(patch.markdown, 'ou_human_1');
     const firstCardId = agyBot.sent[0].id;
     const secondCardId = agyBot.sent[1].id;
     assert.notEqual(firstCardId, secondCardId);

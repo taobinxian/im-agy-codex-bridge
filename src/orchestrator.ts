@@ -160,6 +160,7 @@ interface BotTurnParams {
   prompt: string;
   senderName: string;
   senderUserId?: string;
+  senderOpenId?: string;
   senderKey?: string;
   inboundMentionUserIds?: string[];
   senderRole: 'user' | BotId;
@@ -184,6 +185,7 @@ function mergeSupplement(turn: BotTurnParams, incoming: BotTurnParams, early = f
   turn.prompt += `\n\n[${label}]\n${incoming.prompt}`;
   turn.inboundMentionUserIds = [...new Set([...(turn.inboundMentionUserIds ?? []), ...(incoming.inboundMentionUserIds ?? [])])];
   turn.replyToMessageId = incoming.replyToMessageId ?? turn.replyToMessageId;
+  turn.senderOpenId = incoming.senderOpenId ?? turn.senderOpenId;
 }
 
 const DEFAULT_DEDUP_TTL_MS = 10 * 60 * 1000;
@@ -487,6 +489,7 @@ export class Orchestrator {
       prompt,
       senderName: activeSenderName,
       senderUserId: msg.senderUserId,
+      senderOpenId: msg.senderOpenId,
       senderKey,
       inboundMentionUserIds: msg.mentions.map((m) => m.openId).filter((id): id is string => Boolean(id)),
       senderRole: 'user',
@@ -722,9 +725,21 @@ export class Orchestrator {
     return parts.join(' · ');
   }
 
+  private withFeishuGroupSenderMention(
+    markdown: string,
+    params: Pick<BotTurnParams, 'chatType' | 'senderRole' | 'senderOpenId'>,
+  ): string {
+    if (this.channel !== 'feishu' || params.chatType !== 'group' || params.senderRole !== 'user') return markdown;
+    const openId = params.senderOpenId?.trim();
+    if (!openId) return markdown;
+    const openingTag = `<at id="${openId}">`;
+    return markdown.trimStart().startsWith(openingTag) ? markdown : `${openingTag}</at>\n${markdown}`;
+  }
+
   private sendQueueNotice(params: BotTurnParams, text: string): void {
+    const body = this.withFeishuGroupSenderMention(text, params);
     void this.bots[params.targetBot]
-      .sendMarkdownCard(params.chatId, text, { replyToMessageId: params.replyToMessageId, template: 'grey' })
+      .sendMarkdownCard(params.chatId, body, { replyToMessageId: params.replyToMessageId, template: 'grey' })
       .then((ids) => this.markSentMessageIds(ids))
       .catch(() => undefined);
   }
@@ -872,6 +887,7 @@ export class Orchestrator {
       controller: new AbortController(),
     };
     this.activeTurns.set(activeKey, activeTurn);
+    const withSenderMention = (markdown: string) => this.withFeishuGroupSenderMention(markdown, activeTurn);
 
     const toolEvents: string[] = [];
     let statusLine = '';
@@ -1064,7 +1080,7 @@ export class Orchestrator {
         return;
       }
 
-      const body = renderLiveBody(elapsedSec);
+      const body = withSenderMention(renderLiveBody(elapsedSec));
       const footer = `⏱️ 已用时 ${duration} · 发送 \`/stop\` 可取消`;
       lastPatchAt = Date.now();
       patchPending = false;
@@ -1215,7 +1231,7 @@ export class Orchestrator {
                 replyToMessageId: params.replyToMessageId,
                 template: 'wathet',
               })
-            : await bot.sendMarkdownCard(params.chatId, initialText, {
+            : await bot.sendMarkdownCard(params.chatId, withSenderMention(initialText), {
                 replyToMessageId: params.replyToMessageId,
                 footer: `⏱️ 已用时 ${formatElapsedDuration(0)} · 发送 \`/stop\` 可取消`,
                 template: 'wathet',
@@ -1244,7 +1260,7 @@ export class Orchestrator {
           if (this.shuttingDown) return;
           if (progressMsgId && supportsCardEdit && restarting()) {
             const body = appendOnlyLog?.appendMergeNotice() ?? '📎 已合并后续补充内容，正在一并处理...';
-            await bot.updateMarkdownCard(progressMsgId, body, { template: 'wathet' }).catch(() => false);
+            await bot.updateMarkdownCard(progressMsgId, withSenderMention(body), { template: 'wathet' }).catch(() => false);
             lastPatchAt = Date.now();
             patchPending = false;
           }
@@ -1330,9 +1346,11 @@ export class Orchestrator {
       const displayMarkdown =
         atDirectives.cleanedText || (fileDirectives.length > 0 ? '📎 已生成附件，见下方文件：' : '（已完成）');
       const replacements = this.getAtReplacements();
-      const formattedMarkdown = bot.formatAtMentions
-        ? bot.formatAtMentions(displayMarkdown, replacements)
-        : formatFeishuCardAtMentions(displayMarkdown, replacements);
+      const formattedMarkdown = withSenderMention(
+        bot.formatAtMentions
+          ? bot.formatAtMentions(displayMarkdown, replacements)
+          : formatFeishuCardAtMentions(displayMarkdown, replacements),
+      );
       const chunks = chunkMessage(formattedMarkdown, maxChunkChars);
       const duration = formatElapsedDuration(elapsedSec);
       const footer = `✅ 完成 · 用时 ${duration}`;
@@ -1373,7 +1391,7 @@ export class Orchestrator {
         sentIds.push(...newIds);
         if (supportsCardEdit && progressMsgId) {
           void bot
-            .updateMarkdownCard(progressMsgId, '✅ 执行完成，完整结果已发送至下方新消息。', {
+            .updateMarkdownCard(progressMsgId, withSenderMention('✅ 执行完成，完整结果已发送至下方新消息。'), {
               footer: `⏱️ 用时 ${duration}`,
               template: 'green',
             })
@@ -1490,22 +1508,23 @@ export class Orchestrator {
         this.finalNewMessageAfterSec > 0 && elapsedSec >= this.finalNewMessageAfterSec,
       );
 
+      const errorBody = withSenderMention(errCard.body);
       const patchedErr = !shouldSendFreshError && supportsCardEdit && progressMsgId
-        ? await bot.updateMarkdownCard(progressMsgId, errCard.body, {
+        ? await bot.updateMarkdownCard(progressMsgId, errorBody, {
             footer: errCard.footer,
             template: errCard.template,
           }).catch(() => false)
         : false;
 
       if (!patchedErr) {
-        const sentIds = await bot.sendMarkdownCard(params.chatId, errCard.body, {
+        const sentIds = await bot.sendMarkdownCard(params.chatId, errorBody, {
           replyToMessageId: activeTurn.replyToMessageId,
           footer: errCard.footer,
           template: errCard.template,
         });
         this.markSentMessageIds(sentIds);
         if (shouldSendFreshError && supportsCardEdit && progressMsgId) {
-          void bot.updateMarkdownCard(progressMsgId, '⚠️ 本次任务已中止，详细原因与恢复建议见下方新消息。', {
+          void bot.updateMarkdownCard(progressMsgId, withSenderMention('⚠️ 本次任务已中止，详细原因与恢复建议见下方新消息。'), {
             footer: errCard.footer,
             template: errCard.template === 'grey' ? 'grey' : 'orange',
           }).catch(() => undefined);
