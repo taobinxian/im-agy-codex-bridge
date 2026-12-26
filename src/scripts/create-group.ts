@@ -70,6 +70,9 @@ async function resolveOwnerId(
 
 async function main(): Promise<void> {
   const config = loadConfig({ requireBothApps: true, requireChannel: 'feishu' });
+  if (config.feishuSingleBotMode) {
+    throw new Error('当前为飞书单机器人模式，创建双机器人协作群需要同时配置 AGY 与 Codex 两个飞书 App 的凭据。');
+  }
   const agyBot = new BotClient(config.agyBot, config.feishuDomain);
   const codexBot = new BotClient(config.codexBot, config.feishuDomain);
 

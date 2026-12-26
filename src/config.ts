@@ -107,6 +107,8 @@ export interface WeComConfig {
 
 export interface AppConfig {
   feishuEnabled: boolean;
+  feishuSingleBotMode?: boolean;
+  feishuDefaultBotId?: BotId;
   telegramEnabled: boolean;
   dingtalkEnabled: boolean;
   weixinEnabled: boolean;
@@ -366,13 +368,19 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
   const codexAppId = (process.env.CODEX_FEISHU_APP_ID ?? '').trim();
   const codexAppSecret = (process.env.CODEX_FEISHU_APP_SECRET ?? '').trim();
 
-  const feishuMissing: string[] = [];
-  if (!agyAppId) feishuMissing.push('AGY_FEISHU_APP_ID');
-  if (!agyAppSecret) feishuMissing.push('AGY_FEISHU_APP_SECRET');
-  if (!codexAppId) feishuMissing.push('CODEX_FEISHU_APP_ID');
-  if (!codexAppSecret) feishuMissing.push('CODEX_FEISHU_APP_SECRET');
-  const feishuHasAny = Boolean(agyAppId || agyAppSecret || codexAppId || codexAppSecret);
-  const feishuEnabled = feishuMissing.length === 0;
+  for (const [agent, appId, appSecret] of [['AGY', agyAppId, agyAppSecret], ['CODEX', codexAppId, codexAppSecret]]) {
+    if (Boolean(appId) !== Boolean(appSecret)) {
+      throw new Error(`Incomplete Feishu configuration in .env: missing ${agent}_FEISHU_APP_${appId ? 'SECRET' : 'ID'}.`);
+    }
+  }
+  if (agyAppId && agyAppId === codexAppId) {
+    throw new Error(
+      'AGY_FEISHU_APP_ID and CODEX_FEISHU_APP_ID must be two distinct Feishu apps so both bots can coexist and @mention each other.',
+    );
+  }
+  const hasAgy = Boolean(agyAppId);
+  const hasCodex = Boolean(codexAppId);
+  const feishuEnabled = hasAgy || hasCodex;
 
   const tgAgyToken = (process.env.TELEGRAM_AGY_BOT_TOKEN ?? '').trim();
   const tgCodexToken = (process.env.TELEGRAM_CODEX_BOT_TOKEN ?? '').trim();
@@ -391,25 +399,10 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     if (reqChannel === 'feishu') {
       if (!feishuEnabled) {
         throw new Error(
-          `Missing required Feishu credentials in .env: ${feishuMissing.join(', ')}. Copy .env.example to .env and fill them in.`,
-        );
-      }
-      if (agyAppId === codexAppId) {
-        throw new Error(
-          'AGY_FEISHU_APP_ID and CODEX_FEISHU_APP_ID must be two distinct Feishu apps so both bots can coexist and @mention each other.',
+          'Missing required Feishu credentials in .env: set AGY_FEISHU_APP_ID and AGY_FEISHU_APP_SECRET, or CODEX_FEISHU_APP_ID and CODEX_FEISHU_APP_SECRET, or both pairs.',
         );
       }
     } else {
-      if (feishuHasAny && !feishuEnabled) {
-        throw new Error(
-          `Incomplete Feishu configuration in .env: missing ${feishuMissing.join(', ')}.`,
-        );
-      }
-      if (feishuEnabled && agyAppId === codexAppId) {
-        throw new Error(
-          'AGY_FEISHU_APP_ID and CODEX_FEISHU_APP_ID must be two distinct Feishu apps so both bots can coexist and @mention each other.',
-        );
-      }
       if (telegramHasAny && !telegramEnabled) {
         throw new Error(
           `Incomplete Telegram configuration in .env: missing ${tgMissing.join(', ')}.`,
@@ -494,6 +487,8 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
 
   return {
     feishuEnabled,
+    feishuSingleBotMode: hasAgy !== hasCodex,
+    feishuDefaultBotId: hasAgy ? 'agy' : hasCodex ? 'codex' : undefined,
     telegramEnabled,
     dingtalkEnabled: Boolean(dingtalk),
     weixinEnabled: Boolean(weixin),

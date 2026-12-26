@@ -22,18 +22,16 @@ async function main(): Promise<void> {
   console.log(`- DEFAULT_CWD : ${config.defaultCwd} (${fs.existsSync(config.defaultCwd) ? 'OK' : 'MISSING'})`);
 
   if (config.feishuEnabled) {
-    const agyBot = new BotClient(config.agyBot, config.feishuDomain);
-    const codexBot = new BotClient(config.codexBot, config.feishuDomain);
-
-    console.log('\nChecking Feishu bot identities...');
-    const [agyInfo, codexInfo] = await Promise.all([agyBot.init(), codexBot.init()]);
-
-    console.log(
-      `- Antigravity Bot : appId=${config.agyBot.appId}, name=${agyInfo.appName ?? agyBot.displayName}, open_id=${agyInfo.openId ?? 'N/A'}`,
-    );
-    console.log(
-      `- Codex Bot       : appId=${config.codexBot.appId}, name=${codexInfo.appName ?? codexBot.displayName}, open_id=${codexInfo.openId ?? 'N/A'}`,
-    );
+    console.log(`\nChecking Feishu bot identities (${config.feishuSingleBotMode ? 'single-bot' : 'dual-bot'})...`);
+    const bots = [config.agyBot, config.codexBot]
+      .filter((bot) => bot.appId)
+      .map((bot) => new BotClient(bot, config.feishuDomain));
+    const infos = await Promise.all(bots.map((bot) => bot.init()));
+    for (const [index, bot] of bots.entries()) {
+      const info = infos[index];
+      const label = bot.id === 'agy' ? 'Antigravity Bot' : 'Codex Bot      ';
+      console.log(`- ${label} : appId=${bot.config.appId}, name=${info.appName ?? bot.displayName}, open_id=${info.openId ?? 'N/A'}`);
+    }
   }
 
   if (config.telegramEnabled && config.telegram) {

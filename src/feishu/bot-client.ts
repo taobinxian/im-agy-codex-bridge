@@ -499,6 +499,7 @@ export class BotClient implements BotMessenger {
   readonly id: BotId;
   readonly channel = 'feishu' as const;
   readonly maxChunkChars = 9000;
+  readonly supportsCardEdit = true;
   readonly config: BotAppConfig;
   readonly domain: FeishuDomain;
   readonly client: lark.Client;
@@ -1133,4 +1134,31 @@ export class BotClient implements BotMessenger {
       // Ignore reaction permission or cleanup failures.
     }
   }
+}
+
+export function createFeishuAgentMessenger(
+  transport: BotClient, id: BotId, displayName: string, replyPrefix?: string,
+): BotMessenger {
+  const withPrefix = (text: string): string => {
+    if (!replyPrefix) return text;
+    const mention = /^\s*(<at\s+id="[^"]+"><\/at>)\s*/.exec(text);
+    const body = mention ? text.slice(mention[0].length) : text;
+    if (body.trimStart().startsWith(replyPrefix)) return text;
+    return `${mention ? mention[1] + '\n' : ''}${replyPrefix}\n${body}`;
+  };
+  return {
+    id,
+    displayName,
+    get openId() { return transport.openId; },
+    channel: transport.channel,
+    maxChunkChars: transport.maxChunkChars,
+    supportsCardEdit: transport.supportsCardEdit,
+    formatAtMentions: transport.formatAtMentions.bind(transport),
+    sendText: (chatId, text, replyToMessageId) => transport.sendText(chatId, withPrefix(text), replyToMessageId),
+    sendMarkdownCard: (chatId, markdown, opts) => transport.sendMarkdownCard(chatId, withPrefix(markdown), opts),
+    updateMarkdownCard: (messageId, markdown, opts) => transport.updateMarkdownCard(messageId, withPrefix(markdown), opts),
+    sendLocalFile: transport.sendLocalFile.bind(transport),
+    addReaction: transport.addReaction.bind(transport),
+    removeReaction: transport.removeReaction.bind(transport),
+  };
 }

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { loadConfig } from './config.js';
 import { createDingTalkAgentMessenger, DingTalkBotClient } from './dingtalk/bot-client.js';
-import { BotClient } from './feishu/bot-client.js';
+import { BotClient, createFeishuAgentMessenger } from './feishu/bot-client.js';
 import { Orchestrator } from './orchestrator.js';
 import { StateStore } from './state.js';
 import { TelegramBotClient } from './telegram/bot-client.js';
@@ -49,32 +49,57 @@ async function main(): Promise<void> {
       blockedPathPatterns: config.blockedPathPatterns,
       inboundDir: path.join(path.dirname(config.stateFile), 'inbound', 'feishu'),
     };
-    const feishuAgy = new BotClient(config.agyBot, config.feishuDomain, clientOpts);
-    const feishuCodex = new BotClient(config.codexBot, config.feishuDomain, clientOpts);
-    const [agyInfo, codexInfo] = await Promise.all([feishuAgy.init(), feishuCodex.init()]);
-    if (shuttingDown) return;
+    if (config.feishuSingleBotMode) {
+      const defaultBotId = config.feishuDefaultBotId ?? (config.agyBot.appId ? 'agy' : 'codex');
+      const transportConfig = defaultBotId === 'agy' ? config.agyBot : config.codexBot;
+      const transport = new BotClient(transportConfig, config.feishuDomain, clientOpts);
+      const info = await transport.init();
+      if (shuttingDown) return;
 
-    const feishuOrchestrator = new Orchestrator({
-      config,
-      stateStore,
-      agyBot: feishuAgy,
-      codexBot: feishuCodex,
-    });
-    orchestrators.push(feishuOrchestrator);
+      const agyBot = createFeishuAgentMessenger(
+        transport, 'agy', config.agyBot.name, defaultBotId === 'agy' ? undefined : '[Antigravity]',
+      );
+      const codexBot = createFeishuAgentMessenger(
+        transport, 'codex', config.codexBot.name, defaultBotId === 'codex' ? undefined : '[Codex]',
+      );
+      const orchestrator = new Orchestrator({
+        config, stateStore, agyBot, codexBot, singleBotMode: true, defaultBotId, disableRelay: true,
+      });
+      orchestrators.push(orchestrator);
+      stopHandlers.push(() => transport.stop());
+      await transport.start((msg) => orchestrator.handleIncomingMessage(msg));
+      startupLogs.push(
+        `[Feishu/Lark] WebSocket 已启动 (single-bot, default=${defaultBotId})`,
+        `- Bot : ${transport.displayName} (open_id=${info.openId ?? 'unknown'})`,
+      );
+    } else {
+      const feishuAgy = new BotClient(config.agyBot, config.feishuDomain, clientOpts);
+      const feishuCodex = new BotClient(config.codexBot, config.feishuDomain, clientOpts);
+      const [agyInfo, codexInfo] = await Promise.all([feishuAgy.init(), feishuCodex.init()]);
+      if (shuttingDown) return;
 
-    stopHandlers.push(() => {
-      feishuAgy.stop();
-      feishuCodex.stop();
-    });
-    await Promise.all([
-      feishuAgy.start((msg) => feishuOrchestrator.handleIncomingMessage(msg)),
-      feishuCodex.start((msg) => feishuOrchestrator.handleIncomingMessage(msg)),
-    ]);
-    startupLogs.push(
-      `[Feishu/Lark] WebSocket 已启动`,
-      `- Antigravity Bot : ${feishuAgy.displayName} (open_id=${agyInfo.openId ?? 'unknown'})`,
-      `- Codex Bot       : ${feishuCodex.displayName} (open_id=${codexInfo.openId ?? 'unknown'})`,
-    );
+      const feishuOrchestrator = new Orchestrator({
+        config,
+        stateStore,
+        agyBot: feishuAgy,
+        codexBot: feishuCodex,
+      });
+      orchestrators.push(feishuOrchestrator);
+
+      stopHandlers.push(() => {
+        feishuAgy.stop();
+        feishuCodex.stop();
+      });
+      await Promise.all([
+        feishuAgy.start((msg) => feishuOrchestrator.handleIncomingMessage(msg)),
+        feishuCodex.start((msg) => feishuOrchestrator.handleIncomingMessage(msg)),
+      ]);
+      startupLogs.push(
+        `[Feishu/Lark] WebSocket 已启动`,
+        `- Antigravity Bot : ${feishuAgy.displayName} (open_id=${agyInfo.openId ?? 'unknown'})`,
+        `- Codex Bot       : ${feishuCodex.displayName} (open_id=${codexInfo.openId ?? 'unknown'})`,
+      );
+    }
   }
 
   if (shuttingDown) return;

@@ -7,6 +7,8 @@ import { loadConfig, type AppConfig, type BotId } from '../config.js';
 import type { ChannelKind } from '../channels/types.js';
 import { mergeEnvContent, parseEnvFile } from '../scripts/setup.js';
 import {
+  BotClient,
+  createFeishuAgentMessenger,
   isTransientFeishuNetworkError,
   withFeishuRetry,
   type IncomingMessage,
@@ -735,6 +737,92 @@ function assertSenderMention(markdown: string, openId: string): void {
   assert.ok(markdown.startsWith(tag + '\n'), markdown);
   assert.equal(markdown.indexOf(tag, 1), -1, markdown);
 }
+
+function mockFeishuTransport(config: AppConfig) {
+  const transport = new BotClient({ ...config.agyBot, openIdOverride: 'ou_bot' }, config.feishuDomain);
+  const messages = new MockBotMessenger('agy', 'ou_bot', 'Antigravity');
+  transport.sendText = messages.sendText.bind(messages);
+  transport.sendMarkdownCard = messages.sendMarkdownCard.bind(messages);
+  transport.updateMarkdownCard = messages.updateMarkdownCard.bind(messages);
+  transport.addReaction = messages.addReaction.bind(messages);
+  transport.removeReaction = messages.removeReaction.bind(messages);
+  return { transport, messages };
+}
+
+test('Feishu single-bot messenger keeps mentions first and prefixes text and card edits only once', async (t) => {
+  const { transport, messages } = mockFeishuTransport(createTestConfig(os.tmpdir()));
+  const bot = createFeishuAgentMessenger(transport, 'codex', 'Codex', '[Codex]');
+  assert.equal(bot.id, 'codex');
+  assert.equal(bot.displayName, 'Codex');
+  assert.equal(bot.channel, 'feishu');
+  assert.equal(bot.maxChunkChars, transport.maxChunkChars);
+  assert.equal(bot.supportsCardEdit, true);
+  assert.equal(bot.openId, 'ou_bot');
+  t.mock.getter(transport, 'openId', () => 'ou_resolved');
+  assert.equal(bot.openId, 'ou_resolved');
+  const tag = '<at id="ou_sender"></at>';
+  assert.equal(bot.formatAtMentions?.('请 @小明 回复', [
+    { names: ['小明'], openId: 'ou_sender', displayName: '小明' },
+  ]), `请 ${tag} 回复`);
+
+  await bot.sendText('room', '正文', 'original');
+  assert.equal(messages.sent[0].text, '[Codex]\n正文');
+  assert.equal(messages.sent[0].replyTo, 'original');
+  const [id] = await bot.sendMarkdownCard('room', `  ${tag}\n正文`, { replyToMessageId: 'original' });
+  assert.equal(messages.sent[1].text, `${tag}\n[Codex]\n正文`);
+  assert.equal(messages.sent[1].replyTo, 'original');
+  await bot.updateMarkdownCard(id, `${tag}更新`);
+  await bot.updateMarkdownCard(id, messages.patches[0].markdown);
+  assert.equal(messages.patches[0].markdown, `${tag}\n[Codex]\n更新`);
+  assert.equal(messages.patches[1].markdown, messages.patches[0].markdown);
+});
+
+test('Feishu single-bot Orchestrator routes to AGY or /codex and mentions the sender without relaying', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-feishu-single-'));
+  const config = createTestConfig(tmpDir);
+  const stateStore = new StateStore(config.stateFile, tmpDir);
+  const { transport, messages } = mockFeishuTransport(config);
+  const completed: string[] = [];
+  t.mock.method(transport, 'removeReaction', async (id: string) => { completed.push(id); });
+  const runs: string[] = [];
+  const orchestrator = new Orchestrator({
+    config, stateStore, singleBotMode: true, defaultBotId: 'agy', disableRelay: true,
+    agyBot: createFeishuAgentMessenger(transport, 'agy', 'Antigravity'),
+    codexBot: createFeishuAgentMessenger(transport, 'codex', 'Codex', '[Codex]'),
+    agyRunner: {
+      async run(input) {
+        runs.push('agy:' + input.prompt);
+        return { replyText: '请 @Codex 复核', conversationId: 'test' };
+      },
+    },
+    codexRunner: {
+      async run(input) {
+        runs.push('codex:' + input.prompt);
+        return { replyText: '已复核', sessionName: 'test' };
+      },
+      async closeSession() {},
+    },
+  });
+  t.after(async () => {
+    await orchestrator.shutdown();
+    await stateStore.save();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+  });
+  for (const [messageId, text] of [['a', '规划'], ['b', '/codex 复核']]) {
+    await orchestrator.handleIncomingMessage({
+      botId: 'agy', messageId, text, chatId: 'room', chatType: 'group', messageType: 'text',
+      senderType: 'user', senderOpenId: 'ou_sender', mentionedSelf: true, mentions: [],
+    });
+    await waitForDispatch(() => completed.includes(messageId));
+  }
+  assert.deepEqual(runs, ['agy:规划', 'codex:复核']);
+  assert.equal(messages.sent.length, 2);
+  for (const sent of messages.sent) assertSenderMention(sent.text, 'ou_sender');
+  assert.deepEqual(messages.patches.map((patch) => patch.markdown), [
+    '<at id="ou_sender"></at>\n请 <at id="ou_bot"></at> 复核',
+    '<at id="ou_sender"></at>\n[Codex]\n已复核',
+  ]);
+});
 
 test('Feishu group replies include the sender only on the first chunk and keep the original history', async (t) => {
   const { start, finish, bot, session } = setupDispatch(t);
@@ -1853,6 +1941,54 @@ test('Orchestrator in telegram mode isolates tg: sessions, enforces allowlists, 
   }
 });
 
+test('loadConfig selects the only configured Feishu app and requires distinct apps for dual mode', (t) => {
+  const previous = process.env;
+  t.after(() => { process.env = previous; });
+  const envFile = '/nonexistent/.env';
+  const agy = { AGY_FEISHU_APP_ID: 'cli_agy', AGY_FEISHU_APP_SECRET: 'secret_agy' };
+  const codex = { CODEX_FEISHU_APP_ID: 'cli_codex', CODEX_FEISHU_APP_SECRET: 'secret_codex' };
+  const load = (credentials: Record<string, string>, requireChannel?: 'feishu') => {
+    process.env = { WEIXIN_ENABLED: 'false', ...credentials };
+    return loadConfig({ envFile, requireChannel });
+  };
+
+  assert.throws(() => load({}, 'feishu'), /Missing required Feishu credentials/);
+  for (const [credentials, defaultId] of [[agy, 'agy'], [codex, 'codex']] as const) {
+    for (const channel of [undefined, 'feishu'] as const) {
+      const config = load(credentials, channel);
+      assert.equal(config.feishuEnabled, true);
+      assert.equal(config.feishuSingleBotMode, true);
+      assert.equal(config.feishuDefaultBotId, defaultId);
+    }
+  }
+  assert.throws(() => load({ ...agy, ...codex, CODEX_FEISHU_APP_ID: agy.AGY_FEISHU_APP_ID }),
+    /must be two distinct Feishu apps/);
+  const dual = load({ ...agy, ...codex }, 'feishu');
+  assert.equal(dual.feishuEnabled, true);
+  assert.equal(dual.feishuSingleBotMode, false);
+  assert.equal(dual.feishuDefaultBotId, 'agy');
+});
+
+test('loadConfig identifies the missing Feishu key even when the other app is complete', (t) => {
+  const previous = process.env;
+  t.after(() => { process.env = previous; });
+  for (const [agent, other] of [['AGY', 'CODEX'], ['CODEX', 'AGY']]) {
+    const id = `${agent}_FEISHU_APP_ID`;
+    const secret = `${agent}_FEISHU_APP_SECRET`;
+    process.env = { WEIXIN_ENABLED: 'false', [id]: 'cli_test' };
+    assert.throws(() => loadConfig({ envFile: '/nonexistent/.env' }), {
+      message: `Incomplete Feishu configuration in .env: missing ${secret}.`,
+    });
+    process.env = {
+      WEIXIN_ENABLED: 'false', [secret]: 'secret',
+      [`${other}_FEISHU_APP_ID`]: 'cli_other', [`${other}_FEISHU_APP_SECRET`]: 'other_secret',
+    };
+    assert.throws(() => loadConfig({ envFile: '/nonexistent/.env', requireChannel: 'feishu' }), {
+      message: `Incomplete Feishu configuration in .env: missing ${id}.`,
+    });
+  }
+});
+
 test('loadConfig validates Feishu-only, Telegram-only, dual-channel, and rejects partial configs', () => {
   const keys = [
     'AGY_FEISHU_APP_ID',
@@ -1882,6 +2018,8 @@ test('loadConfig validates Feishu-only, Telegram-only, dual-channel, and rejects
     process.env.TELEGRAM_PROXY_URL = 'http://127.0.0.1:1082';
     const tgOnly = loadConfig({ requireBothApps: true, envFile: '/nonexistent/.env' });
     assert.equal(tgOnly.feishuEnabled, false);
+    assert.equal(tgOnly.feishuSingleBotMode, false);
+    assert.equal(tgOnly.feishuDefaultBotId, undefined);
     assert.equal(tgOnly.telegramEnabled, true);
     assert.equal(tgOnly.telegram?.proxyUrl, 'http://127.0.0.1:1082');
     assert.equal(tgOnly.progressStyle, 'friendly');
