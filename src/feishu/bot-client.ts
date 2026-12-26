@@ -77,6 +77,11 @@ const DEFAULT_MAX_INBOUND_FILE_BYTES = 1024 * 1024 * 1024;
 const INBOUND_RESOURCE_TOO_LARGE = 234037;
 const INBOUND_CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
 const INBOUND_MAX_AGE_MS = 72 * 60 * 60 * 1000;
+const MEDIA_CACHE_TTL_MS = 5 * 60 * 1000;
+const HISTORY_WINDOW_MS = 3 * 60 * 1000;
+const HISTORY_COOLDOWN_MS = 5 * 60 * 1000;
+const MEMBER_CACHE_TTL_MS = 10 * 60 * 1000;
+const PRECEDING_MEDIA_LIMIT = 5;
 const MEDIA_PROBE_TIMEOUT_MS = 10_000;
 const execFileAsync = promisify(execFile);
 const inboundDownloads = new Map<string, Promise<string>>();
@@ -88,6 +93,12 @@ export interface FeishuInboundResource {
   fileKey: string;
   fileName?: string;
   durationMs?: number;
+}
+
+interface MediaEntry {
+  messageId: string;
+  createdAtMs: number;
+  resources: FeishuInboundResource[];
 }
 
 type InboundResourceRequest = NonNullable<Parameters<lark.Client['im']['v1']['messageResource']['get']>[0]>;
@@ -512,6 +523,10 @@ export class BotClient implements BotMessenger {
   private wsClient?: lark.WSClient;
   private botOpenId?: string;
   private resolvedName: string;
+  private readonly pendingMedia = new Map<string, MediaEntry[]>();
+  private readonly consumedMediaIds = new Set<string>();
+  private historyCooldownUntil = 0;
+  private readonly chatMembers = new Map<string, { expiresAt: number; names: Promise<Map<string, string>> }>();
 
   constructor(
     config: BotAppConfig,
@@ -792,6 +807,154 @@ export class BotClient implements BotMessenger {
     return { total, contentType };
   }
 
+  private async loadMemberNames(chatId: string): Promise<Map<string, string>> {
+    const names = new Map<string, string>();
+    try {
+      const res = await this.client.im.v1.chatMembers.get({
+        path: { chat_id: chatId }, params: { member_id_type: 'open_id', page_size: 100 },
+      });
+      if (!res?.code) {
+        for (const item of res?.data?.items ?? []) {
+          if (item.member_id && item.name?.trim()) names.set(item.member_id, item.name.trim());
+        }
+      }
+    } catch {
+      // Cache an empty page for the same cooldown on lookup failures.
+    }
+    return names;
+  }
+
+  private async groupSenderName(chatId: string, openId: string): Promise<string> {
+    const now = Date.now();
+    let cached = this.chatMembers.get(chatId);
+    if (!cached || cached.expiresAt <= now) {
+      for (const [id, page] of this.chatMembers) {
+        if (page.expiresAt <= now) this.chatMembers.delete(id);
+      }
+      cached = { expiresAt: now + MEMBER_CACHE_TTL_MS, names: this.loadMemberNames(chatId) };
+      this.chatMembers.set(chatId, cached);
+    }
+    return (await cached.names).get(openId) ?? `群成员(${openId.slice(-6)})`;
+  }
+
+  private async describeResources(messageId: string, resources: FeishuInboundResource[]): Promise<string[]> {
+    const lines: string[] = [];
+    for (const resource of resources) {
+      const label = inboundLabels[resource.kind];
+      const fileName = safeInboundFileName(resource.fileName ?? '');
+      try {
+        const filePath = await this.downloadInboundResource(messageId, resource);
+        const duration = resource.durationMs ? formatElapsedDuration(resource.durationMs / 1000) : '';
+        const details = [fileName, duration].filter(Boolean).join(', ');
+        lines.push(`[飞书${label}] ${filePath}${details ? ` (${details})` : ''}`);
+      } catch (err) {
+        const name = fileName || safeInboundFileName(resource.fileKey);
+        lines.push(`[飞书${label}下载失败: ${name} (${await formatInboundError(err)})]`);
+      }
+    }
+    return lines;
+  }
+
+  private markMediaConsumed(messageId: string): void {
+    this.consumedMediaIds.add(messageId);
+    if (this.consumedMediaIds.size > 500) this.consumedMediaIds.delete(this.consumedMediaIds.values().next().value!);
+  }
+
+  private async prependQuote(msg: IncomingMessage, parentId: string): Promise<boolean> {
+    try {
+      const res = await this.client.im.v1.message.get({ path: { message_id: parentId } });
+      const item = res?.data?.items?.[0];
+      if (res?.code || !item) return false;
+      if (item.deleted) {
+        this.markMediaConsumed(parentId);
+        return false;
+      }
+      const type = item.msg_type ?? 'text';
+      const content = item.body?.content ?? '';
+      const text = extractMessageText(type, content).slice(0, 1500).trim();
+      const resources = extractFeishuResources(type, content);
+      if (resources.length) this.markMediaConsumed(parentId);
+      const lines = await this.describeResources(parentId, resources);
+      const quote = [text, ...lines].filter(Boolean).join('\n');
+      if (quote) msg.text = [`[引用消息]\n${quote}`, msg.text].filter(Boolean).join('\n\n');
+      return resources.length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  private async historyMedia(msg: IncomingMessage, before: number): Promise<MediaEntry[]> {
+    if (Date.now() < this.historyCooldownUntil) return [];
+    try {
+      const res = await this.client.im.v1.message.list({
+        params: { container_id_type: 'chat', container_id: msg.chatId, page_size: 10, sort_type: 'ByCreateTimeDesc' },
+      });
+      if (res?.code) throw res;
+      const items = res?.data?.items ?? [];
+      const start = items.findIndex((item) => item.message_id === msg.messageId) + 1;
+      const entries: MediaEntry[] = [];
+      for (const item of items.slice(start)) {
+        if (item.deleted || !item.message_id) continue;
+        const { createdAtMs } = messageCreationTime(item.create_time);
+        if (createdAtMs === undefined || before - createdAtMs > HISTORY_WINDOW_MS) break;
+        if (createdAtMs > before) continue;
+        if (item.sender?.sender_type !== 'user' || item.sender.id !== msg.senderOpenId) break;
+        const resources = extractFeishuResources(item.msg_type ?? 'text', item.body?.content ?? '');
+        if (!resources.length) break;
+        entries.push({ messageId: item.message_id, createdAtMs, resources });
+      }
+      return entries;
+    } catch (err) {
+      const code = (await parseInboundError(err))?.code;
+      if ((code === 230027 || code === 99991672) && Date.now() >= this.historyCooldownUntil) {
+        this.historyCooldownUntil = Date.now() + HISTORY_COOLDOWN_MS;
+        console.warn(`[BotClient:${this.id}] message.list permission denied (code=${code}), skipping history for 5 minutes`);
+      }
+      return [];
+    }
+  }
+
+  private cacheGroupMedia(key: string, entry: MediaEntry): void {
+    const cutoff = entry.createdAtMs - MEDIA_CACHE_TTL_MS;
+    for (const [id, entries] of this.pendingMedia) {
+      if (entries[0].createdAtMs < cutoff) this.pendingMedia.delete(id);
+    }
+    const cached = this.pendingMedia.get(key) ?? [];
+    if (this.consumedMediaIds.has(entry.messageId) || cached.some((item) => item.messageId === entry.messageId)) return;
+    // Newest first, including when several images arrive in the same millisecond.
+    const live = [entry, ...cached.filter((item) => item.createdAtMs >= cutoff)];
+    live.sort((a, b) => b.createdAtMs - a.createdAtMs);
+    this.pendingMedia.set(key, live.slice(0, PRECEDING_MEDIA_LIMIT));
+  }
+
+  private async prependPrecedingMedia(msg: IncomingMessage, key: string): Promise<void> {
+    const before = msg.createdAtMs ?? Date.now();
+    const cached = this.pendingMedia.get(key) ?? [];
+    let candidates = cached.filter((entry) =>
+      entry.createdAtMs <= before && before - entry.createdAtMs <= MEDIA_CACHE_TTL_MS &&
+      entry.messageId !== msg.messageId && !this.consumedMediaIds.has(entry.messageId));
+    if (!candidates.length) candidates = await this.historyMedia(msg, before);
+    // Claim the whole batch before awaiting downloads so concurrent questions cannot reuse it.
+    const selected: MediaEntry[] = [];
+    let remaining = PRECEDING_MEDIA_LIMIT;
+    for (const entry of candidates) {
+      if (this.consumedMediaIds.has(entry.messageId)) continue;
+      this.markMediaConsumed(entry.messageId);
+      const resources = entry.resources.slice(0, remaining);
+      selected.unshift({ ...entry, resources });
+      remaining -= resources.length;
+      if (!remaining) break;
+    }
+    const pending = this.pendingMedia.get(key)?.filter((entry) =>
+      before - entry.createdAtMs <= MEDIA_CACHE_TTL_MS && !this.consumedMediaIds.has(entry.messageId));
+    if (pending?.length) this.pendingMedia.set(key, pending);
+    else this.pendingMedia.delete(key);
+    if (!selected.length) return;
+    const lines: string[] = [];
+    for (const entry of selected) lines.push(...await this.describeResources(entry.messageId, entry.resources));
+    msg.text = [`[同发送人前序附件]\n${lines.join('\n')}`, msg.text].filter(Boolean).join('\n\n');
+  }
+
   private async handleReceiveEvent(
     data: RawReceiveEvent,
     onMessage: (msg: IncomingMessage) => Promise<void>,
@@ -804,27 +967,26 @@ export class BotClient implements BotMessenger {
       ` type=${normalized.messageType} length=${normalized.text.length}${command ? ` cmd=/${command.kind}` : ''}` +
       ` chat=${normalized.chatId} (${normalized.chatType}) senderType=${normalized.senderType} unionId=${normalized.senderUnionId ?? '-'} openId=${normalized.senderOpenId ?? '-'} mentionedSelf=${normalized.mentionedSelf}`,
     );
-    const resources = extractFeishuResources(normalized.messageType, data.message?.content ?? '');
-    if (
-      resources.length > 0 &&
-      (data.sender?.sender_type ?? 'user') === 'user' &&
-      data.sender?.sender_id?.open_id !== this.botOpenId
-    ) {
-      const resourceLines: string[] = [];
-      for (const resource of resources) {
-        const label = inboundLabels[resource.kind];
-        const fileName = safeInboundFileName(resource.fileName ?? '');
-        try {
-          const filePath = await this.downloadInboundResource(normalized.messageId, resource);
-          const duration = resource.durationMs ? formatElapsedDuration(resource.durationMs / 1000) : '';
-          const details = [fileName, duration].filter(Boolean).join(', ');
-          resourceLines.push(`[飞书${label}] ${filePath}${details ? ` (${details})` : ''}`);
-        } catch (err) {
-          const name = fileName || safeInboundFileName(resource.fileKey);
-          resourceLines.push(`[飞书${label}下载失败: ${name} (${await formatInboundError(err)})]`);
-        }
+    const { senderOpenId, mentionedSelf, parentId, chatType } = normalized;
+    if (normalized.senderType === 'user' && (!this.botOpenId || senderOpenId !== this.botOpenId)) {
+      const resources = extractFeishuResources(normalized.messageType, data.message?.content ?? '');
+      const groupKey = chatType === 'group' && senderOpenId ? `${normalized.chatId}:${senderOpenId}` : undefined;
+      const needsContext = mentionedSelf && !command;
+      const hasQuotedMedia = needsContext && parentId && await this.prependQuote(normalized, parentId);
+      if (groupKey && !mentionedSelf && resources.length) {
+        this.cacheGroupMedia(groupKey, {
+          messageId: normalized.messageId, createdAtMs: normalized.createdAtMs ?? Date.now(), resources,
+        });
+      } else if (mentionedSelf && resources.length) {
+        if (groupKey) this.markMediaConsumed(normalized.messageId);
+        const lines = await this.describeResources(normalized.messageId, resources);
+        normalized.text = [normalized.text, ...lines].filter(Boolean).join('\n\n').trim();
+      } else if (groupKey && needsContext && !hasQuotedMedia) {
+        await this.prependPrecedingMedia(normalized, groupKey);
       }
-      normalized.text = [normalized.text, ...resourceLines].filter(Boolean).join('\n\n').trim();
+      if (chatType === 'group' && senderOpenId) {
+        normalized.senderDisplayName = await this.groupSenderName(normalized.chatId, senderOpenId);
+      }
     }
     this.scheduleInboundCleanup();
     await onMessage(normalized);

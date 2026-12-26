@@ -32,7 +32,7 @@ function event(messageId: string, messageType: string, content: object) {
     message: {
       message_id: messageId,
       chat_id: 'oc_group',
-      chat_type: 'group',
+      chat_type: 'p2p',
       message_type: messageType,
       content: JSON.stringify(content),
       mentions: [] as Array<{ key: string; id: { open_id: string }; name: string }>,
@@ -41,6 +41,21 @@ function event(messageId: string, messageType: string, content: object) {
 }
 
 type ReceiveEvent = ReturnType<typeof event>;
+
+function groupEvent(id: string, type: string, content: object, sender = 'ou_user', time = Date.now()) {
+  const data = event(id, type, content);
+  data.sender.sender_id.open_id = sender;
+  data.message.chat_type = 'group';
+  Object.assign(data.message, { create_time: String(time) });
+  return data;
+}
+
+function mention(id: string, text: string, parentId?: string) {
+  const data = groupEvent(id, 'text', { text: `@_user_1 ${text}` });
+  data.message.mentions.push({ key: '@_user_1', id: { open_id: 'ou_agy' }, name: 'Antigravity' });
+  Object.assign(data.message, { parent_id: parentId });
+  return data;
+}
 
 async function connect(
   t: TestContext, bot: BotClient, onMessage?: (msg: IncomingMessage) => Promise<void>,
@@ -421,7 +436,175 @@ test('inbound cleanup removes old files and leaves active writes alone', { timeo
   assert.equal(readDir.mock.callCount(), 0);
 });
 
-test('an unmentioned group video stays in recentMessages for the following Antigravity mention', { timeout: 3000 }, async (t) => {
+function groupBot(t: TestContext) {
+  const bot = new BotClient(botConfig(), 'feishu', { inboundDir: tempDir(t) });
+  const downloads: string[] = [];
+  t.mock.method(bot.client.im.v1.messageResource, 'get', async ({ path }: ResourceRequest) => {
+    downloads.push(path.message_id);
+    return downloadResponse(path.file_key, 'image/png');
+  });
+  t.mock.method(bot.client.im.v1.chatMembers, 'get', async () => ({ data: { items: [] } }));
+  return { bot, downloads };
+}
+
+function historyImage(id: string, sender = 'ou_user', time = Date.now()) {
+  return {
+    message_id: id, msg_type: 'image', create_time: String(time),
+    sender: { id: sender, sender_type: 'user' },
+    body: { content: JSON.stringify({ image_key: id }) },
+  };
+}
+
+test('an @ alone on a quoted picture creates a nonempty prompt and takes precedence over history', async (t) => {
+  const { bot, downloads } = groupBot(t);
+  const get = t.mock.method(bot.client.im.v1.message, 'get', async () => ({ data: { items: [historyImage('parent')] } }));
+  const list = t.mock.method(bot.client.im.v1.message, 'list', async () => ({ data: { items: [] } }));
+  const { receive } = await connect(t, bot);
+  const msg = await receive(mention('reply', '', 'parent'));
+  assert.equal(msg.mentionedSelf, true);
+  assert.deepEqual(get.mock.calls[0]?.arguments[0], { path: { message_id: 'parent' } });
+  assert.deepEqual(downloads, ['parent']);
+  assert.match(msg.text, /^\[引用消息\]\n\[飞书图片\] \/.*\.png$/);
+  assert.equal(list.mock.callCount(), 0);
+});
+
+test('quoted text is bounded, slash commands bypass context and unavailable parents preserve the question', async (t) => {
+  const { bot } = groupBot(t);
+  const get = t.mock.method(bot.client.im.v1.message, 'get', async ({ path }: { path: { message_id: string } }) => {
+    if (path.message_id === 'missing') throw new Error('not found');
+    return { data: { items: [{ deleted: path.message_id === 'deleted', body: { content: JSON.stringify({ text: '文'.repeat(1600) }) } }] } };
+  });
+  const list = t.mock.method(bot.client.im.v1.message, 'list', async () => ({ data: { items: [] } }));
+  const { receive } = await connect(t, bot);
+  assert.equal((await receive(mention('cmd', '/status', 'p'))).text, '/status');
+  assert.equal(get.mock.callCount(), 0);
+  assert.equal(list.mock.callCount(), 0);
+  assert.equal((await receive(mention('a', '请总结', 'p'))).text, '[引用消息]\n' + '文'.repeat(1500) + '\n\n请总结');
+  for (const id of ['missing', 'deleted']) assert.equal((await receive(mention(id + '-reply', '问题', id))).text, '问题');
+});
+
+test('unmentioned group images are downloaded once in creation order for the same sender and chat', async (t) => {
+  const { bot, downloads } = groupBot(t);
+  const list = t.mock.method(bot.client.im.v1.message, 'list', async () => ({
+    data: { items: [historyImage('second'), historyImage('first')] },
+  }));
+  const { receive } = await connect(t, bot);
+  const now = Date.now();
+  await receive(groupEvent('second', 'image', { image_key: 'b' }, 'ou_user', now - 1000));
+  await receive(groupEvent('first', 'image', { image_key: 'a' }, 'ou_user', now - 240_000));
+  await receive(groupEvent('expired', 'image', { image_key: 'old' }, 'ou_user', now - 301_000));
+  await receive(groupEvent('other', 'image', { image_key: 'other' }, 'ou_other'));
+  const elsewhere = groupEvent('elsewhere', 'image', { image_key: 'elsewhere' });
+  elsewhere.message.chat_id = 'oc_elsewhere';
+  await receive(elsewhere);
+  assert.deepEqual(downloads, []);
+  const msg = await receive(mention('question', '比较一下'));
+  assert.deepEqual(downloads, ['first', 'second']);
+  assert.equal(list.mock.callCount(), 0);
+  assert.match(msg.text, /^\[同发送人前序附件\]\n\[飞书图片\] .*\.png\n+\[飞书图片\] .*\.png\n+比较一下$/);
+  assert.equal((await receive(mention('next', '继续'))).text, '继续');
+  assert.equal(list.mock.callCount(), 1);
+  assert.deepEqual(downloads, ['first', 'second']);
+});
+
+test('only the newest five images are kept and equal timestamps preserve arrival order', async (t) => {
+  const { bot, downloads } = groupBot(t);
+  t.mock.method(bot.client.im.v1.message, 'list', async () => ({ data: { items: [] } }));
+  const { receive } = await connect(t, bot);
+  const now = Date.now();
+  for (const id of ['1', '2', '3', '4', '5', '6']) {
+    await receive(groupEvent(id, 'image', { image_key: id }, 'ou_user', now));
+  }
+  await receive(mention('question', '看图'));
+  assert.deepEqual(downloads, ['2', '3', '4', '5', '6']);
+  assert.equal((await receive(mention('next', '继续'))).text, '继续');
+});
+
+test('a mentioned post downloads its own picture without looking up history', async (t) => {
+  const { bot, downloads } = groupBot(t);
+  const list = t.mock.method(bot.client.im.v1.message, 'list', async () => ({ data: { items: [] } }));
+  const { receive } = await connect(t, bot);
+  const post = groupEvent('post', 'post', { content: [[{ tag: 'img', image_key: 'pic' }]] });
+  post.message.mentions = mention('post', '').message.mentions;
+  assert.match((await receive(post)).text, /^\[飞书图片\]/);
+  assert.deepEqual(downloads, ['post']);
+  assert.equal(list.mock.callCount(), 0);
+});
+
+test('history starts before the mention and stops at the first different sender', async (t) => {
+  const { bot, downloads } = groupBot(t);
+  const items = [
+    historyImage('newer'), { message_id: 'question' }, historyImage('b'), historyImage('a'),
+    historyImage('other', 'ou_other'), historyImage('older'),
+  ];
+  const list = t.mock.method(bot.client.im.v1.message, 'list', async () => ({ data: { items } }));
+  const { receive } = await connect(t, bot);
+  const msg = await receive(mention('question', '看图'));
+  assert.deepEqual(list.mock.calls[0]?.arguments[0], {
+    params: { container_id_type: 'chat', container_id: 'oc_group', page_size: 10, sort_type: 'ByCreateTimeDesc' },
+  });
+  assert.deepEqual(downloads, ['a', 'b']);
+  assert.match(msg.text, /^\[同发送人前序附件\]/);
+  assert.match(msg.text, /看图$/);
+});
+
+test('history without the current message respects the three minute window and text boundaries', async (t) => {
+  const { bot, downloads } = groupBot(t);
+  const items = [historyImage('fresh'), historyImage('old', 'ou_user', Date.now() - 181_000)];
+  t.mock.method(bot.client.im.v1.message, 'list', async () => ({ data: { items } }));
+  const { receive } = await connect(t, bot);
+  await receive(mention('question', '看图'));
+  items.unshift({ ...historyImage('text'), msg_type: 'text' }, historyImage('behind-text'));
+  assert.equal((await receive(mention('next', '继续'))).text, '继续');
+  assert.deepEqual(downloads, ['fresh']);
+});
+
+test('history permission errors warn once and cool down without dropping questions', async (t) => {
+  const { bot } = groupBot(t);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const list = t.mock.method(bot.client.im.v1.message, 'list', async () => {
+    throw resourceError(99991672, 'no permission', false);
+  });
+  list.mock.mockImplementationOnce(async () => ({ code: 230027 }));
+  const { receive } = await connect(t, bot);
+  const warn = t.mock.method(console, 'warn', () => {});
+  assert.equal((await receive(mention('first', '问题一'))).text, '问题一');
+  assert.equal((await receive(mention('second', '问题二'))).text, '问题二');
+  assert.equal(list.mock.callCount(), 1);
+  assert.equal(warn.mock.callCount(), 1);
+  now += 300_001;
+  await receive(mention('third', '问题三'));
+  await receive(mention('fourth', '问题四'));
+  assert.equal(list.mock.callCount(), 2);
+  assert.equal(warn.mock.callCount(), 2);
+});
+
+test('group names are cached per chat, including failures, and private messages skip lookup', async (t) => {
+  const bot = new BotClient(botConfig(), 'feishu', { inboundDir: tempDir(t) });
+  const members = t.mock.method(bot.client.im.v1.chatMembers, 'get', async ({ path }: { path: { chat_id: string } }) => {
+    if (path.chat_id === 'oc_denied') throw resourceError(99991672, 'no permission', false);
+    return { data: { items: [{ member_id: 'ou_111111', name: '徐立立' }, { member_id: 'ou_222222', name: '晓秋' }] } };
+  });
+  const { receive } = await connect(t, bot);
+  assert.equal((await receive(event('dm', 'text', { text: '你好' }))).senderDisplayName, undefined);
+  assert.equal(members.mock.callCount(), 0);
+  for (const [id, name] of [['ou_111111', '徐立立'], ['ou_222222', '晓秋']]) {
+    assert.equal((await receive(groupEvent(id, 'text', { text: '你好' }, id))).senderDisplayName, name);
+  }
+  assert.deepEqual(members.mock.calls[0]?.arguments[0], {
+    path: { chat_id: 'oc_group' }, params: { member_id_type: 'open_id', page_size: 100 },
+  });
+  assert.equal(members.mock.callCount(), 1);
+  for (const id of ['ou_111111', 'ou_222222']) {
+    const denied = groupEvent('denied-' + id, 'text', { text: '你好' }, id);
+    denied.message.chat_id = 'oc_denied';
+    assert.equal((await receive(denied)).senderDisplayName, '群成员(' + id.slice(-6) + ')');
+  }
+  assert.equal(members.mock.callCount(), 2);
+});
+
+test('a group video reaches the Antigravity prompt only when the sender mentions the bot', { timeout: 3000 }, async (t) => {
   const dir = tempDir(t);
   const config: AppConfig = {
     feishuEnabled: true, telegramEnabled: false, dingtalkEnabled: false, weixinEnabled: false, wecomEnabled: false,
@@ -433,7 +616,9 @@ test('an unmentioned group video stays in recentMessages for the following Antig
   };
   const agy = new BotClient(config.agyBot, 'feishu', { inboundDir: path.join(dir, 'inbound') });
   const codex = new BotClient(config.codexBot, 'feishu');
-  t.mock.method(agy.client.im.v1.messageResource, 'get', async () => downloadResponse('video', 'video/mp4'));
+  const download = t.mock.method(agy.client.im.v1.messageResource, 'get', async () => downloadResponse('video', 'video/mp4'));
+  t.mock.method(agy.client.im.v1.chatMembers, 'get', async () => ({ data: { items: [] } }));
+  const list = t.mock.method(agy.client.im.v1.message, 'list', async () => ({ data: { items: [] } }));
   t.mock.method(agy, 'addReaction', async () => undefined);
   t.mock.method(agy, 'sendMarkdownCard', async () => []);
   const stateStore = new StateStore(config.stateFile, dir);
@@ -446,17 +631,17 @@ test('an unmentioned group video stays in recentMessages for the following Antig
   const orchestrator = new Orchestrator({ config, stateStore, agyBot: agy, codexBot: codex, agyRunner: { run } });
   const { receive } = await connect(t, agy, (msg) => orchestrator.handleIncomingMessage(msg));
 
-  const video = await receive(event('om_group_video', 'media', { file_key: 'video', file_name: 'demo.mp4', duration: 15000 }));
+  const video = await receive(groupEvent('om_group_video', 'media', { file_key: 'video', file_name: 'demo.mp4', duration: 15000 }));
   assert.equal(video.mentionedSelf, false);
   assert.equal(run.mock.callCount(), 0);
-  assert.equal(stateStore.getSession('oc_group').recentMessages[0]?.text, video.text);
-  assert.match(video.text, /^\[飞书视频\] \/.*\.mp4 \(demo\.mp4, 15秒\)$/);
+  assert.equal(download.mock.callCount(), 0);
+  assert.equal(video.text, '');
 
-  const mention = event('om_mention', 'text', { text: '@_user_1 看一下上面视频' });
-  mention.message.mentions = [{ key: '@_user_1', id: { open_id: agy.openId! }, name: agy.displayName }];
-  await receive(mention);
+  await receive(mention('om_mention', '看一下上面视频'));
   const prompt = await promptReceived;
-  assert.ok(prompt.includes(video.text));
+  assert.equal(download.mock.callCount(), 1);
+  assert.equal(list.mock.callCount(), 0);
+  assert.match(prompt, /\[同发送人前序附件\]\n\[飞书视频\] \/.*\.mp4 \(demo\.mp4, 15秒\)/);
   assert.match(prompt, /看一下上面视频/);
   assert.match(prompt, /\[SEND_FILE:\/绝对路径\/文件名\].*\.mp4 视频和音频/);
   while (!stateStore.getSession('oc_group').recentMessages.some((message) => message.senderRole === 'agy')) {
