@@ -129,6 +129,7 @@ export interface AppConfig {
   ownerEmail?: string;
   agyBin: string;
   agyModel?: string;
+  agyProject?: string;
   agyMode: AgyMode;
   agySkipPermissions: boolean;
   acpxBin: string;
@@ -521,6 +522,7 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     ownerEmail: process.env.OWNER_EMAIL?.trim() || undefined,
     agyBin: resolveBinaryPath(process.env.AGY_BIN, 'agy', ['/opt/homebrew/bin', '/usr/local/bin']),
     agyModel: process.env.AGY_MODEL?.trim() || undefined,
+    agyProject: process.env.AGY_PROJECT?.trim() || undefined,
     agyMode,
     agySkipPermissions: parseBoolean(process.env.AGY_SKIP_PERMISSIONS, true),
     acpxBin: resolveBinaryPath(process.env.ACPX_BIN, 'acpx', [

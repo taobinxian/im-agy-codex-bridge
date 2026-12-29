@@ -422,6 +422,8 @@ export class AgyRunner {
     }
     if (conversationId) {
       args.push('--conversation', conversationId);
+    } else if (this.config.agyProject) {
+      args.push('--project', this.config.agyProject);
     }
 
     const acc = new AgyStreamAccumulator(conversationId);

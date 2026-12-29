@@ -311,6 +311,18 @@ test('loadConfig uses generic defaults and parses BLOCKED_PATH_PATTERNS', () => 
   }
 });
 
+test('loadConfig trims AGY_PROJECT and treats empty or whitespace values as unset', (t) => {
+  const previous = process.env;
+  t.after(() => { process.env = previous; });
+  const read = (value: string) => {
+    process.env = { AGY_PROJECT: value, WEIXIN_ENABLED: 'false' };
+    return loadConfig({ requireBothApps: false, envFile: '/nonexistent/.env' }).agyProject;
+  };
+  assert.equal(read('  日常任务  '), '日常任务');
+  assert.equal(read(''), undefined);
+  assert.equal(read('  \t '), undefined);
+});
+
 test('loadConfig defaults Feishu long-task cards to five minutes and accepts overrides', () => {
   const previous = process.env.FEISHU_LONG_TASK_CARD_INTERVAL_SEC;
   const options = { requireBothApps: false, envFile: '/nonexistent/.env' };
@@ -389,6 +401,47 @@ function createTestConfig(tmpDir: string, maxBotHops = 2): AppConfig {
     stateFile: path.join(tmpDir, 'state.json'),
   };
 }
+
+async function captureAgySessionArgs(t: TestContext, agyProject?: string, conversationId?: string) {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-agy-project-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const agyBin = path.join(cwd, 'fake-agy');
+  fs.writeFileSync(agyBin, [
+    '#!/usr/bin/env node',
+    'const args = process.argv.slice(2);',
+    'require("node:fs").appendFileSync("argv.jsonl", JSON.stringify(args) + "\\n");',
+    'if (args.includes("expired")) process.exit(1);',
+    'console.log(JSON.stringify({ response: "ok" }));',
+  ].join('\n'), { mode: 0o755 });
+  const config = { ...createTestConfig(cwd), agyBin, agyProject };
+  await new AgyRunner(config).run({
+    cwd, conversationId, prompt: '你好', senderName: '用户', senderRole: 'user', recentMessages: [],
+  });
+  return fs.readFileSync(path.join(cwd, 'argv.jsonl'), 'utf8').trim().split('\n').map((line) => {
+    const args: string[] = JSON.parse(line);
+    return args.flatMap((arg, i) => arg === '--conversation' || arg === '--project' ? [arg, args[i + 1]] : []);
+  });
+}
+
+test('AgyRunner passes AGY_PROJECT when starting a conversation', async (t) => {
+  assert.deepEqual(await captureAgySessionArgs(t, '日常任务'), [['--project', '日常任务']]);
+});
+
+test('AgyRunner omits AGY_PROJECT when resuming an existing conversation', async (t) => {
+  assert.deepEqual(await captureAgySessionArgs(t, '日常任务', 'existing'), [['--conversation', 'existing']]);
+});
+
+test('AgyRunner passes AGY_PROJECT only on the fresh retry after a failed resume', async (t) => {
+  const project = 'bb894ce4-2bc1-43c9-9ea4-06840cf349c2';
+  assert.deepEqual(await captureAgySessionArgs(t, project, 'expired'), [
+    ['--conversation', 'expired'],
+    ['--project', project],
+  ]);
+});
+
+test('AgyRunner omits --project when AGY_PROJECT is unset', async (t) => {
+  assert.deepEqual(await captureAgySessionArgs(t), [[]]);
+});
 
 test('buildAgyPrompt asks for concrete progress in plain Chinese on every channel', () => {
   const config = createTestConfig(os.tmpdir());
