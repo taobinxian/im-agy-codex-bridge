@@ -136,6 +136,7 @@ export interface AppConfig {
   codexModel?: string;
   codexReasoningEffort?: string;
   codexPermissions: CodexPermissionMode;
+  codexSessionMaxMb?: number;
   sessionScope: SessionScope;
   progressStyle?: ProgressStyle;
   feishuLongTaskCardIntervalSec?: number;
@@ -473,6 +474,7 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
   const codexPermRaw = (process.env.CODEX_PERMISSIONS ?? 'approve-all').trim().toLowerCase();
   const codexPermissions: CodexPermissionMode =
     codexPermRaw === 'approve-reads' ? 'approve-reads' : 'approve-all';
+  const codexSessionMaxMb = Number(process.env.CODEX_SESSION_MAX_MB?.trim() || '32');
 
   const scopeRaw = (process.env.SESSION_SCOPE ?? 'chat').trim().toLowerCase();
   const sessionScope: SessionScope = scopeRaw === 'thread' ? 'thread' : 'chat';
@@ -533,6 +535,7 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     codexModel: process.env.CODEX_MODEL?.trim() || undefined,
     codexReasoningEffort: process.env.CODEX_REASONING_EFFORT?.trim() || undefined,
     codexPermissions,
+    codexSessionMaxMb: Number.isFinite(codexSessionMaxMb) && codexSessionMaxMb >= 0 ? codexSessionMaxMb : 32,
     sessionScope,
     progressStyle: process.env.PROGRESS_STYLE?.trim().toLowerCase() === 'technical' ? 'technical' : 'friendly',
     feishuLongTaskCardIntervalSec: parseNonNegativeInt(process.env.FEISHU_LONG_TASK_CARD_INTERVAL_SEC, 300),

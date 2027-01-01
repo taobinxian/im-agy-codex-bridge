@@ -311,6 +311,16 @@ test('loadConfig uses generic defaults and parses BLOCKED_PATH_PATTERNS', () => 
   }
 });
 
+test('loadConfig defaults invalid Codex session limits to 32 MiB and preserves zero', (t) => {
+  const previous = process.env;
+  t.after(() => { process.env = previous; });
+  for (const [value, expected] of [['', 32], ['-1', 32], ['0oops', 32], ['0', 0], ['16', 16]] as const) {
+    process.env = { CODEX_SESSION_MAX_MB: value, WEIXIN_ENABLED: 'false' };
+    const config = loadConfig({ requireBothApps: false, envFile: '/nonexistent/.env' });
+    assert.equal(config.codexSessionMaxMb, expected, value);
+  }
+});
+
 test('loadConfig trims AGY_PROJECT and treats empty or whitespace values as unset', (t) => {
   const previous = process.env;
   t.after(() => { process.env = previous; });
@@ -463,6 +473,8 @@ test('isRecoverableCodexSessionError distinguishes stale sessions from unrelated
     "Cannot change this thread's model provider from 'custom' to 'openai' on resume",
     'Model provider mismatch on resume',
     'QUEUE_RUNTIME_PROMPT_FAILED',
+    'Queue owner disconnected before acknowledging',
+    'Queue observer output backlog limit reached',
     'ACP agent exited before initialize completed',
     'failed to load configuration',
     'Failed to resume thread',
@@ -484,6 +496,94 @@ const processOk: SpawnResult = { exitCode: 0, stdout: '', stderr: '', aborted: f
 function codexChunk(text: string): string {
   return JSON.stringify({ params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
 }
+
+test('CodexRunner accepts only a record ID from the first ensure line without path separators', async () => {
+  for (const [stdout, expected] of [
+    ['abc\t(created)\nmore output', 'abc'],
+    ['\nabc\t(existing)', undefined],
+    ['../abc\t(existing)', undefined],
+    ['..\\abc\t(existing)', undefined],
+  ] as const) {
+    const runner = new CodexRunner(createTestConfig(codexInput.cwd), {
+      async runProcess() { return { ...processOk, stdout }; },
+    });
+    assert.equal(await runner.ensureSession(codexInput.cwd, 'test'), expected);
+  }
+});
+
+test('CodexRunner rotates before prompting only at or above an enabled session limit', async (t) => {
+  const acpxSessionsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-acpx-'));
+  t.after(() => fs.rmSync(acpxSessionsDir, { recursive: true, force: true }));
+  const recordId = 'record:1';
+  const file = path.join(acpxSessionsDir, `${encodeURIComponent(recordId)}.json`);
+  fs.writeFileSync(file, '');
+  const oldName = buildCodexSessionName(codexInput.sessionKey, codexInput.cwd, 1);
+  const freshName = buildCodexSessionName(codexInput.sessionKey, codexInput.cwd, 2);
+  const mib = 1024 * 1024;
+  for (const [size, limit, rotate] of [[mib - 1, 1, false], [mib, 1, true], [mib + 1, 1, true], [mib + 1, 0, false]] as const) {
+    await t.test(`${size} bytes with limit ${limit} MiB`, async (subtest) => {
+      fs.truncateSync(file, size);
+      const warn = subtest.mock.method(console, 'warn', () => {});
+      const calls: string[] = [];
+      const progress: RunnerProgress[] = [];
+      const runner = new CodexRunner({ ...createTestConfig(codexInput.cwd), codexSessionMaxMb: limit }, {
+        acpxSessionsDir,
+        async runProcess(_command, args, options) {
+          if (args.includes('ensure')) {
+            calls.push(`ensure ${args.at(-1)}`);
+            return { ...processOk, stdout: args.at(-1) === oldName ? `${recordId}\t(existing)\n` : 'new\t(created)\n' };
+          }
+          if (args.includes('close')) calls.push(`close ${args.at(-1)}`);
+          if (options.onStdoutLine) {
+            calls.push(`prompt ${args.at(-2)}`);
+            options.onStdoutLine(codexChunk('完成'));
+          }
+          return processOk;
+        },
+      });
+      const result = await runner.run({ ...codexInput, onProgress: (p) => progress.push(p) });
+      const sessionName = rotate ? freshName : oldName;
+      assert.deepEqual(result, { replyText: '完成', sessionName, epoch: rotate ? 2 : 1 });
+      assert.deepEqual(calls, [
+        `ensure ${oldName}`, ...(rotate ? [`close ${oldName}`, `ensure ${freshName}`] : []), `prompt ${sessionName}`,
+      ]);
+      assert.equal(progress.some((p) => p.statusLine?.includes('新会话')), rotate);
+      assert.equal(warn.mock.calls.length, rotate ? 1 : 0);
+      if (rotate) assert.match(warn.mock.calls[0].arguments[0], /record:1.*MiB.*epoch 2/);
+    });
+  }
+});
+
+test('CodexRunner closes a disconnected queue but only replays a prompt without streamed text', async (t) => {
+  const oldName = buildCodexSessionName(codexInput.sessionKey, codexInput.cwd, 1);
+  const freshName = buildCodexSessionName(codexInput.sessionKey, codexInput.cwd, 2);
+  for (const streamed of [false, true]) {
+    await t.test(streamed ? 'partial output' : 'no output', async (subtest) => {
+      subtest.mock.method(console, 'warn', () => {});
+      const calls: string[] = [];
+      const runner = new CodexRunner(createTestConfig(codexInput.cwd), {
+        async runProcess(_command, args, options) {
+          if (args.includes('close')) calls.push(`close ${args.at(-1)}`);
+          if (!options.onStdoutLine) return processOk;
+          calls.push(`prompt ${args.at(-2)}`);
+          if (args.at(-2) === oldName) {
+            if (streamed) options.onStdoutLine(codexChunk('已执行'));
+            return { ...processOk, exitCode: 1, stderr: 'Queue owner disconnected before prompt completion; outcome unknown' };
+          }
+          options.onStdoutLine(codexChunk('恢复成功'));
+          return processOk;
+        },
+      });
+      if (streamed) {
+        await assert.rejects(runner.run(codexInput), /体积超限.*已自动清理旧会话.*重试/);
+        assert.deepEqual(calls, [`prompt ${oldName}`, `close ${oldName}`]);
+      } else {
+        assert.deepEqual(await runner.run(codexInput), { replyText: '恢复成功', sessionName: freshName, epoch: 2 });
+        assert.deepEqual(calls, [`prompt ${oldName}`, `close ${oldName}`, `prompt ${freshName}`]);
+      }
+    });
+  }
+});
 
 test('CodexRunner retries a provider mismatch once with a fresh configured session', async (t) => {
   const config = createTestConfig(codexInput.cwd);
@@ -1336,6 +1436,7 @@ test('Orchestrator restores a quoted Codex worker key and recovered epoch withou
 });
 
 test('Orchestrator /status summarizes both runs and /stop aborts both within the session', async (t) => {
+  const error = t.mock.method(console, 'error', () => {});
   const { start, send, finish, bot, completed } = setupDispatch(t);
   const first = await start('a', '主任务');
   const second = await start('b', '[文件]', { senderUserId: 'B' });
@@ -1350,6 +1451,7 @@ test('Orchestrator /status summarizes both runs and /stop aborts both within the
   assert.ok(first.signal?.aborted && second.signal?.aborted);
   assert.equal(other.signal?.aborted, false);
   await waitForDispatch(() => completed.length === 2);
+  assert.equal(error.mock.calls.length, 0);
   await finish(2, 'other');
 });
 
@@ -2244,6 +2346,7 @@ test('Orchestrator sends fresh error cards for long turns and finalizes short an
   ] as const) {
     await t.test(scenario.name, { timeout: 3000 }, async (subtest) => {
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-error-card-'));
+      const error = subtest.mock.method(console, 'error', () => {});
       const config = createTestConfig(tmpDir);
       if (scenario.channel === 'dingtalk') {
         config.dingtalk = {
@@ -2301,6 +2404,11 @@ test('Orchestrator sends fresh error cards for long turns and finalizes short an
       }
       await finished;
 
+      const key = scenario.channel === 'dingtalk' ? 'dt:error-chat' : 'error-chat';
+      assert.equal(error.mock.calls.length, 1);
+      assert.ok(error.mock.calls[0].arguments[0].startsWith(
+        `[Orchestrator:agy] Turn failed (session=${key}, elapsed=${scenario.seconds}s): 执行超时`,
+      ));
       const initialId = agyBot.sent[0].id;
       const fresh = agyBot.sent.find((m) => m.text.includes('等待超时'));
       const patched = agyBot.patches.find((p) => p.messageId === initialId && p.markdown.includes('等待超时'));

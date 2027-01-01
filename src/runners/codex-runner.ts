@@ -1,4 +1,7 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type { ChannelKind } from '../channels/types.js';
 import type { AppConfig } from '../config.js';
 import type { RecentMessage } from '../state.js';
@@ -63,8 +66,14 @@ function formatAcpxRpcError(error: NonNullable<AcpxJsonRpcLine['error']>): strin
   return parts.filter(Boolean).join(': ') || '未知错误';
 }
 
+function isQueueDisconnect(detail: string): boolean {
+  return /queue owner disconnected before (?:prompt completion|acknowledging)/i.test(detail)
+    || /queue observer output backlog limit reached/i.test(detail);
+}
+
 export function isRecoverableCodexSessionError(detail: string): boolean {
   return /internal error/i.test(detail)
+    || isQueueDisconnect(detail)
     || /cannot change this thread's model provider/i.test(detail)
     || /model provider.*on resume/i.test(detail)
     || /failed to (?:load|resume) (?:session|configuration|thread)/i.test(detail)
@@ -173,11 +182,13 @@ function buildTimeoutMessage(
 export class CodexRunner {
   private readonly config: AppConfig;
   private readonly runProcess: typeof runChildProcess;
+  private readonly acpxSessionsDir: string;
   private readonly configuredSessions = new Set<string>();
 
-  constructor(config: AppConfig, deps?: { runProcess?: typeof runChildProcess }) {
+  constructor(config: AppConfig, deps?: { runProcess?: typeof runChildProcess; acpxSessionsDir?: string }) {
     this.config = config;
     this.runProcess = deps?.runProcess ?? runChildProcess;
+    this.acpxSessionsDir = deps?.acpxSessionsDir ?? path.join(os.homedir(), '.acpx', 'sessions');
   }
 
   private getPermissionArgs(): string[] {
@@ -231,7 +242,7 @@ export class CodexRunner {
     this.configuredSessions.add(key);
   }
 
-  async ensureSession(cwd: string, sessionName: string, signal?: AbortSignal): Promise<void> {
+  async ensureSession(cwd: string, sessionName: string, signal?: AbortSignal): Promise<string | undefined> {
     const res = await this.runProcess(
       this.config.acpxBin,
       ['--cwd', cwd, 'codex', 'sessions', 'ensure', '-s', sessionName],
@@ -248,6 +259,8 @@ export class CodexRunner {
       const detail = res.stderr.trim() || res.stdout.trim() || `exitCode=${res.exitCode}`;
       throw new Error(`acpx sessions ensure 失败: ${detail.slice(0, 600)}`);
     }
+    const recordId = res.stdout.split('\n', 1)[0].trim().split(/\s+/, 1)[0];
+    return recordId && !/[\\/]/.test(recordId) ? recordId : undefined;
   }
 
   async closeSession(cwd: string, sessionName: string): Promise<void> {
@@ -267,43 +280,52 @@ export class CodexRunner {
   }
 
   async run(input: CodexRunInput): Promise<CodexRunResult> {
-    const sessionName = buildCodexSessionName(input.sessionKey, input.cwd, input.epoch);
-    const first = await this.runOnce(input, sessionName);
-    if (first.aborted) {
-      throw new Error('任务已被用户通过 /stop 中断。');
-    }
-    if (first.timedOut) {
-      throw new Error(buildTimeoutMessage(this.config.codexBot.name, first.timeoutKind, this.config, first.streamedText));
-    }
-    if (first.ok) {
-      return { replyText: first.replyText, sessionName, epoch: input.epoch };
-    }
+    const maxMb = this.config.codexSessionMaxMb ?? 32;
+    let epoch = input.epoch;
+    let retried = false;
+    while (true) {
+      const sessionName = buildCodexSessionName(input.sessionKey, input.cwd, epoch);
+      const result = await this.runOnce(input, sessionName, epoch === input.epoch ? maxMb : 0);
+      if ('sizeMb' in result) {
+        console.warn(
+          `[CodexRunner] Session ${sessionName} (recordId=${result.recordId}) is ${result.sizeMb.toFixed(2)} MiB >= ${maxMb} MiB, rotating to epoch ${epoch + 1}.`,
+        );
+        input.onProgress?.({ statusLine: '旧 Codex 会话体积已达上限，正在自动切换新会话...' });
+        await this.closeSession(input.cwd, sessionName);
+        epoch++;
+        continue;
+      }
+      if (result.aborted) {
+        throw new Error('任务已被用户通过 /stop 中断。');
+      }
+      if (result.timedOut) {
+        throw new Error(buildTimeoutMessage(this.config.codexBot.name, result.timeoutKind, this.config, result.streamedText));
+      }
+      if (result.ok) {
+        return { replyText: result.replyText, sessionName, epoch };
+      }
 
-    if (!first.streamedText.trim() && isRecoverableCodexSessionError(first.detail ?? '')) {
-      const nextEpoch = input.epoch + 1;
+      const detail = result.detail || '未知错误';
+      const streamed = result.streamedText.trim();
+      if (streamed && isQueueDisconnect(detail)) {
+        await this.closeSession(input.cwd, sessionName);
+        console.warn(`[CodexRunner] Closed session ${sessionName} after partial output, skipping replay: ${detail}`);
+        throw new Error('旧 Codex 会话体积超限导致结果回传中断，已自动清理旧会话。为避免重复执行，请确认进度后重试继续。');
+      }
+      if (streamed || retried || !isRecoverableCodexSessionError(detail)) {
+        throw new Error(`Codex 执行失败: ${detail.slice(0, 800)}`);
+      }
       console.warn(
-        `[CodexRunner] Session ${sessionName} failed (${first.detail}), closing and retrying fresh (epoch ${nextEpoch}).`,
+        `[CodexRunner] Session ${sessionName} failed (${detail}), closing and retrying fresh (epoch ${epoch + 1}).`,
       );
       input.onProgress?.({ statusLine: '旧 Codex 会话不兼容或已失效，正在开启新会话重试...' });
       await this.closeSession(input.cwd, sessionName);
-      const freshSessionName = buildCodexSessionName(input.sessionKey, input.cwd, nextEpoch);
-      const retry = await this.runOnce(input, freshSessionName);
-      if (retry.aborted) {
-        throw new Error('任务已被用户通过 /stop 中断。');
-      }
-      if (retry.timedOut) {
-        throw new Error(buildTimeoutMessage(this.config.codexBot.name, retry.timeoutKind, this.config, retry.streamedText));
-      }
-      if (retry.ok) {
-        return { replyText: retry.replyText, sessionName: freshSessionName, epoch: nextEpoch };
-      }
-      throw new Error(`Codex 执行失败: ${(retry.detail || '未知错误').slice(0, 800)}`);
+      retried = true;
+      epoch++;
     }
-
-    throw new Error(`Codex 执行失败: ${(first.detail || '未知错误').slice(0, 800)}`);
   }
 
-  private async runOnce(input: CodexRunInput, sessionName: string): Promise<{
+  private async runOnce(input: CodexRunInput, sessionName: string, maxMb: number): Promise<{ recordId: string; sizeMb: number } | {
     ok: boolean;
     aborted: boolean;
     timedOut: boolean;
@@ -312,14 +334,22 @@ export class CodexRunner {
     streamedText: string;
     detail?: string;
   }> {
+    let recordId: string | undefined;
     try {
-      await this.ensureSession(input.cwd, sessionName, input.signal);
+      recordId = await this.ensureSession(input.cwd, sessionName, input.signal);
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       if (detail.includes('/stop')) {
         return { ok: false, aborted: true, timedOut: false, replyText: '', streamedText: '' };
       }
       return { ok: false, aborted: false, timedOut: false, replyText: '', streamedText: '', detail };
+    }
+    if (recordId && maxMb > 0) {
+      const file = path.join(this.acpxSessionsDir, `${encodeURIComponent(recordId)}.json`);
+      const size = fs.statSync(file, { throwIfNoEntry: false })?.size;
+      if (size !== undefined && size >= maxMb * 1024 * 1024) {
+        return { recordId, sizeMb: size / (1024 * 1024) };
+      }
     }
     await this.applySessionModelConfig(input.cwd, sessionName, input.signal);
 

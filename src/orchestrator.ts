@@ -1495,6 +1495,9 @@ export class Orchestrator {
       const msgText = activeTurn.abortReason === 'user-stop'
         ? '任务已被用户通过 /stop 中断。'
         : err instanceof Error ? err.message : String(err);
+      if (activeTurn.abortReason !== 'user-stop') {
+        console.error(`[Orchestrator:${params.targetBot}] Turn failed (session=${params.sessionKey}, elapsed=${elapsedSec}s): ${msgText}`);
+      }
       const lastToolEvent = toolEvents.at(-1);
       const lastStage = focusText || progressSteps?.find((step) => step.status === 'in_progress')?.title
         || (lastToolEvent ? (this.progressStyle === 'friendly' ? describeFriendlyAction(lastToolEvent) : lastToolEvent) : undefined)
