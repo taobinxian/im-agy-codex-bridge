@@ -19,7 +19,7 @@ Run a local bridge service that connects **Antigravity (`agy`)** and **Codex (`a
 
 ## 2. Prerequisites
 
-Verify local Node (`>=20`) and agent CLIs:
+Verify local Node (`>=22.13`) and agent CLIs:
 
 ```bash
 node -v
