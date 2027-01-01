@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { loadConfig } from '../config.js';
 import { BridgeScheduler, parseJobId, runProbe } from '../scheduler.js';
@@ -28,9 +30,16 @@ async function main() {
   if (command === 'probe') return runProbe(args.preset ?? required('probe-preset'), fixedNow);
   const limit = args.limit === undefined ? undefined : Number(args.limit);
   if (limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0)) throw new Error('--limit 必须是正整数');
+  let stateFile: string | undefined;
+  if (args.db === undefined) {
+    const bridgeRoot = fileURLToPath(new URL('../..', import.meta.url));
+    // loadConfig 会相对当前工作目录将 STATE_FILE 解析为绝对路径。
+    process.chdir(bridgeRoot);
+    stateFile = loadConfig({ envFile: path.join(bridgeRoot, '.env'), requireBothApps: false }).stateFile;
+  }
   const scheduler = new BridgeScheduler({
     dbPath: args.db,
-    stateFile: args.db ? undefined : loadConfig({ requireBothApps: false }).stateFile,
+    stateFile,
     now: fixedNow === undefined ? undefined : () => fixedNow,
   });
   try {

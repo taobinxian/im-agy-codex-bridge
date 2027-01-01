@@ -205,6 +205,25 @@ test('/cron 只管理本会话，手动执行不消耗计划，取消原因可�
   assert.match(cards.at(-1)!.text, /delivered/);
 });
 
+test('bridge-cron 跨目录调用时使用安装目录的数据库，不在调用目录建库', t => {
+  const root = path.dirname(temporaryDb(t));
+  const cwd = path.dirname(temporaryDb(t));
+  fs.cpSync(new URL('../', import.meta.url), path.join(root, 'dist'), { recursive: true });
+  fs.copyFileSync(new URL('../../package.json', import.meta.url), path.join(root, 'package.json'));
+  fs.symlinkSync(fileURLToPath(new URL('../../node_modules', import.meta.url)), path.join(root, 'node_modules'), 'junction');
+  const script = path.join(root, 'dist/scripts/bridge-cron.js');
+  for (const dir of ['data', 'custom']) {
+    if (dir === 'custom') fs.writeFileSync(path.join(root, '.env'), 'STATE_FILE=./custom/state.json\n');
+    const res = spawnSync(process.execPath, [script, 'list', '--all'], {
+      cwd, encoding: 'utf8', env: { ...process.env, STATE_FILE: undefined },
+    });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    assert.deepEqual(JSON.parse(res.stdout), { ok: true, jobs: [] });
+    assert.equal(fs.existsSync(path.join(cwd, 'data/scheduler.db')), false);
+    assert.ok(fs.existsSync(path.join(root, dir, 'scheduler.db')));
+  }
+});
+
 test('bridge-cron 多进程共用数据库，取消保留记录，删除级联清理', t => {
   const db = temporaryDb(t);
   const cli = (...args: string[]) => {
