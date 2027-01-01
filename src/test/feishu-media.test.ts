@@ -651,6 +651,7 @@ test('a group video reaches the Antigravity prompt only when the sender mentions
 });
 
 type FileUpload = NonNullable<Parameters<BotClient['client']['im']['v1']['file']['create']>[0]>['data'];
+type DrivePart = NonNullable<Parameters<BotClient['client']['drive']['v1']['file']['uploadPart']>[0]>;
 type ImageUpload = NonNullable<Parameters<BotClient['client']['im']['v1']['image']['create']>[0]>['data'];
 type MessageCreate = NonNullable<Parameters<BotClient['client']['im']['v1']['message']['create']>[0]>['data'];
 
@@ -684,6 +685,154 @@ function fixture(dir: string, fileName: string): string {
   fs.writeFileSync(result, 'fixture bytes');
   return result;
 }
+
+const MiB = 1024 * 1024;
+
+function largeFixture(dir: string, name: string, size = 31 * MiB): string {
+  const file = fixture(dir, name);
+  fs.truncateSync(file, size);
+  return file;
+}
+
+function mockDriveRoot(t: TestContext, bot: BotClient) {
+  return t.mock.method(bot.client, 'request', async () => ({ code: 0, data: { token: 'root' } }));
+}
+
+test('large files upload in order to Drive and reply with the original file link instead of an IM upload', async (t) => {
+  const file = largeFixture(tempDir(t), 'report.zip');
+  const blockSize = 8 * MiB;
+  const fd = fs.openSync(file, 'r+');
+  for (let i = 0; i < 4; i++) fs.writeSync(fd, Buffer.from([i + 1]), 0, 1, i * blockSize);
+  fs.closeSync(fd);
+  const bot = new BotClient(botConfig(), 'feishu');
+  const root = mockDriveRoot(t, bot);
+  const drive = bot.client.drive.v1;
+  const prepare = t.mock.method(drive.file, 'uploadPrepare', async () => ({
+    code: 0, data: { upload_id: 'upload', block_size: blockSize, block_num: 4 },
+  }));
+  const parts: number[] = [];
+  t.mock.method(drive.file, 'uploadPart', async ({ data }: DrivePart) => {
+    assert.ok(Buffer.isBuffer(data.file));
+    assert.equal(data.upload_id, 'upload');
+    assert.equal(data.size, data.seq === 3 ? 7 * MiB : blockSize);
+    assert.equal(data.file.length, data.size);
+    assert.equal(data.file[0], data.seq + 1);
+    parts.push(data.seq);
+    return null;
+  });
+  const finish = t.mock.method(drive.file, 'uploadFinish', async () => {
+    assert.deepEqual(parts, [0, 1, 2, 3]);
+    return { code: 0, data: { file_token: 'original' } };
+  });
+  const member = t.mock.method(drive.permissionMember, 'create', async () => ({ code: 0 }));
+  const share = t.mock.method(drive.permissionPublic, 'patch', async () => ({ code: 0 }));
+  const meta = t.mock.method(drive.meta, 'batchQuery', async () => ({
+    code: 0, data: { metas: [{ url: 'https://team.feishu.cn/file/original' }] },
+  }));
+  const card = t.mock.method(bot, 'sendMarkdownCard', async () => ['om_card']);
+  const { calls } = mockUploads(t, bot);
+  assert.deepEqual(await bot.sendLocalFile('oc_group', file, 'om_reply'), { ok: true, messageId: 'om_card' });
+  assert.deepEqual(calls, []);
+  assert.deepEqual(root.mock.calls[0].arguments[0], { method: 'GET', url: '/open-apis/drive/explorer/v2/root_folder/meta' });
+  assert.deepEqual(prepare.mock.calls[0].arguments[0], {
+    data: { file_name: 'report.zip', parent_type: 'explorer', parent_node: 'root', size: 31 * MiB },
+  });
+  assert.deepEqual(finish.mock.calls[0].arguments[0], { data: { upload_id: 'upload', block_num: 4 } });
+  assert.deepEqual(member.mock.calls[0].arguments[0], {
+    path: { token: 'original' }, params: { type: 'file', need_notification: false },
+    data: { member_type: 'openchat', member_id: 'oc_group', perm: 'view' },
+  });
+  assert.deepEqual(share.mock.calls[0].arguments[0], {
+    path: { token: 'original' }, params: { type: 'file' },
+    data: { external_access: true, link_share_entity: 'anyone_readable' },
+  });
+  assert.deepEqual(meta.mock.calls[0].arguments[0], {
+    data: { request_docs: [{ doc_token: 'original', doc_type: 'file' }], with_url: true },
+  });
+  const [chatId, markdown, options] = card.mock.calls[0].arguments;
+  assert.equal(chatId, 'oc_group');
+  assert.ok(markdown);
+  assert.match(markdown, /report\.zip.*31\.0 ?MB/);
+  assert.match(markdown, /30 ?MB.*无损.*飞书云空间/);
+  assert.ok(markdown.includes('[打开 / 下载原文件](https://team.feishu.cn/file/original)'));
+  assert.deepEqual(options, { replyToMessageId: 'om_reply', template: 'blue' });
+});
+
+test('large MP4 falls back to native media on missing Drive permission and removes the compressed copy', async (t) => {
+  const dir = tempDir(t);
+  const video = largeFixture(dir, '4k.mp4');
+  const compressed = fixture(dir, 'small.mp4');
+  const bot = new BotClient(botConfig(), 'feishu', {
+    compressVideoForFeishu: async (input) => {
+      assert.equal(input, video);
+      return { filePath: compressed, cleanup: () => fs.promises.unlink(compressed) };
+    },
+    extractVideoCoverAndDuration: async (input) => {
+      assert.equal(input, compressed);
+      return { coverPath: fixture(dir, 'cover.jpg'), durationMs: 26000 };
+    },
+  });
+  mockDriveRoot(t, bot);
+  t.mock.method(bot.client.drive.v1.file, 'uploadPrepare', async () => ({ code: 99991672, msg: 'Access denied' }));
+  const { calls } = mockUploads(t, bot);
+  assert.deepEqual(await bot.sendLocalFile('oc_group', video), { ok: true, messageId: 'om_sent' });
+  assert.deepEqual(calls, [
+    { imageType: 'message' },
+    { file_type: 'mp4', file_name: 'small.mp4', duration: 26000 },
+    { type: 'media', content: { file_key: 'mp4_key', image_key: 'img_key' } },
+  ]);
+  assert.equal(fs.existsSync(compressed), false);
+  assert.equal(fs.statSync(video).size, 31 * MiB);
+});
+
+test('large non-video reports the Drive permission needed instead of attempting IM', async (t) => {
+  const bot = new BotClient(botConfig(), 'feishu');
+  mockDriveRoot(t, bot);
+  t.mock.method(bot.client.drive.v1.file, 'uploadPrepare', async () => { throw resourceError(99991672, 'Access denied', false); });
+  const { calls } = mockUploads(t, bot);
+  const sent = await bot.sendLocalFile('oc_group', largeFixture(tempDir(t), 'archive.zip'));
+  assert.equal(sent.ok, false);
+  assert.match(sent.error ?? '', /30 ?MB.*云空间上传失败.*drive:drive/);
+  assert.deepEqual(calls, []);
+});
+
+test('an oversized compressed copy is removed without attempting IM and reports both failures', async (t) => {
+  const dir = tempDir(t);
+  const copy = largeFixture(dir, 'copy.mp4', 30 * MiB + 1);
+  const bot = new BotClient(botConfig(), 'feishu', {
+    compressVideoForFeishu: async () => ({ filePath: copy, cleanup: () => fs.unlinkSync(copy) }),
+  });
+  mockDriveRoot(t, bot);
+  t.mock.method(bot.client.drive.v1.file, 'uploadPrepare', async () => ({ code: 99991672 }));
+  const { calls } = mockUploads(t, bot);
+  const sent = await bot.sendLocalFile('oc_group', largeFixture(dir, 'original.mp4'));
+  assert.equal(sent.ok, false);
+  assert.match(sent.error ?? '', /云空间上传失败.*99991672.*视频压制失败.*30MB/);
+  assert.equal(fs.existsSync(copy), false);
+  assert.deepEqual(calls, []);
+});
+
+test('outbound limit uses options before env and rejects oversized files before contacting Drive or IM', async (t) => {
+  const previous = process.env.FEISHU_MAX_OUTBOUND_FILE_MB;
+  t.after(() => {
+    if (previous === undefined) delete process.env.FEISHU_MAX_OUTBOUND_FILE_MB;
+    else process.env.FEISHU_MAX_OUTBOUND_FILE_MB = previous;
+  });
+  const dir = tempDir(t);
+  for (const [env, maxOutboundFileBytes, limit] of [
+    ['31', 32 * MiB, 32], ['31', undefined, 31], ['29', undefined, 500], ['Infinity', undefined, 500],
+  ] as const) {
+    process.env.FEISHU_MAX_OUTBOUND_FILE_MB = env;
+    const bot = new BotClient(botConfig(), 'feishu', { maxOutboundFileBytes });
+    const root = mockDriveRoot(t, bot);
+    const { calls } = mockUploads(t, bot);
+    const sent = await bot.sendLocalFile('oc_group', largeFixture(dir, 'report.pdf', limit * MiB + 1));
+    assert.equal(sent.ok, false);
+    assert.ok(sent.error?.includes(`超过 ${limit}MB 上限`));
+    assert.equal(root.mock.callCount(), 0);
+    assert.deepEqual(calls, []);
+  }
+});
 
 test('MP4 and Opus send as native media and audio with positive integer durations', async (t) => {
   const dir = tempDir(t);

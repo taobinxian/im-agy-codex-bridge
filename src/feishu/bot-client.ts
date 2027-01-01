@@ -72,6 +72,8 @@ interface RawReceiveEvent {
 }
 
 const MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024;
+const MAX_IM_FILE_UPLOAD_BYTES = 30 * 1024 * 1024;
+const DEFAULT_MAX_OUTBOUND_FILE_BYTES = 500 * 1024 * 1024;
 const DEFAULT_INBOUND_RANGE_CHUNK_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_INBOUND_FILE_BYTES = 1024 * 1024 * 1024;
 const INBOUND_RESOURCE_TOO_LARGE = 234037;
@@ -107,6 +109,11 @@ export interface VideoCoverAndDuration {
   coverPath?: string;
   durationMs?: number;
   cleanup?: () => Promise<void> | void;
+}
+
+interface CompressedVideo {
+  filePath: string;
+  cleanup: () => Promise<void> | void;
 }
 
 const inboundLabels = { image: '图片', video: '视频', audio: '语音', file: '文件' };
@@ -236,6 +243,33 @@ async function probeMediaDurationMs(filePath: string): Promise<number | undefine
   }
 }
 
+async function defaultCompressVideoForFeishu(filePath: string): Promise<CompressedVideo> {
+  const durationMs = await probeMediaDurationMs(filePath);
+  if (!durationMs) throw new Error('ffprobe 无法获取视频时长');
+  const durationSec = durationMs / 1000;
+  const targetVideoKbps = Math.floor((27.5 * 8192) / durationSec - 128);
+  if (targetVideoKbps < 250) throw new Error('视频过长，压制后码率将低于 250 kbps');
+
+  const maxEdge = targetVideoKbps >= 4000 ? 0 : targetVideoKbps >= 1200 ? 1920 : 1280;
+  const args = ['-nostdin', '-y', '-i', filePath];
+  if (maxEdge) {
+    args.push('-vf', `scale='min(iw,${maxEdge})':'min(ih,${maxEdge})':force_original_aspect_ratio=decrease:force_divisible_by=2`);
+  }
+  const tmpOut = path.join(os.tmpdir(), `im-agy-feishu-video-${randomBytes(8).toString('hex')}.mp4`);
+  const cleanup = () => fs.promises.rm(tmpOut, { force: true });
+  try {
+    await execFileAsync('ffmpeg', [
+      ...args, '-c:v', 'libx264', '-preset', 'fast', '-b:v', `${targetVideoKbps}k`,
+      '-maxrate', `${Math.round(targetVideoKbps * 1.15)}k`, '-bufsize', `${targetVideoKbps * 2}k`,
+      '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', tmpOut,
+    ], { timeout: 180_000, killSignal: 'SIGKILL' });
+    return { filePath: tmpOut, cleanup };
+  } catch (err) {
+    await cleanup();
+    throw new Error(`ffmpeg 压制失败（${(err as NodeJS.ErrnoException).code ?? '超时或进程退出'}）`);
+  }
+}
+
 async function defaultExtractVideoCoverAndDuration(filePath: string): Promise<VideoCoverAndDuration> {
   const coverPath = path.join(os.tmpdir(), `im-agy-feishu-cover-${process.pid}-${randomBytes(8).toString('hex')}.jpg`);
   const cleanup = () => fs.promises.rm(coverPath, { force: true });
@@ -271,12 +305,13 @@ interface FeishuApiErrorData {
   msg?: string;
 }
 
-function formatFeishuApiError(err: unknown): string {
+function formatFeishuApiError(err: unknown, api: 'im' | 'drive' = 'im'): string {
   if (err && typeof err === 'object') {
     const error = err as FeishuApiErrorData & { response?: { data?: FeishuApiErrorData } };
     const respData = error.response?.data ?? error;
     if (typeof respData.code === 'number' && respData.code !== 0) {
       if (respData.code === 99991672) {
+        if (api === 'drive') return '缺少飞书云空间权限 (code=99991672)，请开通 drive:drive 或 drive:file:upload 并发布应用';
         return `缺少飞书应用权限 (code=99991672): ${respData.msg ?? '请检查 im:resource 权限是否开通并发布版本'}`;
       }
       if (respData.code === 230055) {
@@ -518,6 +553,9 @@ export class BotClient implements BotMessenger {
   private readonly inboundDir: string;
   private readonly inboundRangeChunkBytes: number;
   private readonly maxInboundFileBytes: number;
+  private readonly maxOutboundFileBytes: number;
+  private readonly compressVideoForFeishu: typeof defaultCompressVideoForFeishu;
+  private driveRootToken?: string;
   private readonly extractVideoCoverAndDuration: (filePath: string) => Promise<VideoCoverAndDuration>;
   private readonly probeAudioDurationMs: (filePath: string) => Promise<number | undefined>;
   private wsClient?: lark.WSClient;
@@ -536,6 +574,8 @@ export class BotClient implements BotMessenger {
       inboundDir?: string;
       inboundRangeChunkBytes?: number;
       maxInboundFileBytes?: number;
+      maxOutboundFileBytes?: number;
+      compressVideoForFeishu?: typeof defaultCompressVideoForFeishu;
       extractVideoCoverAndDuration?: (filePath: string) => Promise<VideoCoverAndDuration>;
       probeAudioDurationMs?: (filePath: string) => Promise<number | undefined>;
     },
@@ -549,6 +589,10 @@ export class BotClient implements BotMessenger {
     const maxBytes = options?.maxInboundFileBytes ?? Number(process.env.FEISHU_MAX_INBOUND_FILE_BYTES);
     this.inboundRangeChunkBytes = Number.isSafeInteger(chunkBytes) && chunkBytes > 0 ? chunkBytes : DEFAULT_INBOUND_RANGE_CHUNK_BYTES;
     this.maxInboundFileBytes = Number.isSafeInteger(maxBytes) && maxBytes > 0 ? maxBytes : DEFAULT_MAX_INBOUND_FILE_BYTES;
+    const outboundBytes = options?.maxOutboundFileBytes ?? Number(process.env.FEISHU_MAX_OUTBOUND_FILE_MB) * 1024 * 1024;
+    this.maxOutboundFileBytes = Number.isFinite(outboundBytes) && outboundBytes >= MAX_IM_FILE_UPLOAD_BYTES
+      ? outboundBytes : DEFAULT_MAX_OUTBOUND_FILE_BYTES;
+    this.compressVideoForFeishu = options?.compressVideoForFeishu ?? defaultCompressVideoForFeishu;
     this.extractVideoCoverAndDuration = options?.extractVideoCoverAndDuration ?? defaultExtractVideoCoverAndDuration;
     this.probeAudioDurationMs = options?.probeAudioDurationMs ?? probeMediaDurationMs;
     this.botOpenId = config.openIdOverride;
@@ -1217,24 +1261,135 @@ export class BotClient implements BotMessenger {
     return fileKey;
   }
 
+  private async uploadToDrive(filePath: string, size: number): Promise<string> {
+    if (!this.driveRootToken) {
+      const root = await this.client.request<FeishuApiErrorData & { data?: { token?: string } }>({
+        method: 'GET', url: '/open-apis/drive/explorer/v2/root_folder/meta',
+      });
+      if (root.code) throw root;
+      if (!root.data?.token) throw new Error('未获取到云空间根目录 token');
+      this.driveRootToken = root.data.token;
+    }
+
+    const file = this.client.drive.v1.file;
+    const prepare = await file.uploadPrepare({
+      data: { file_name: path.basename(filePath), parent_type: 'explorer', parent_node: this.driveRootToken, size },
+    });
+    if (prepare.code) throw prepare;
+    const { upload_id, block_size, block_num } = prepare.data ?? {};
+    if (!upload_id || !block_size || block_num !== Math.ceil(size / block_size)) {
+      throw new Error('云空间返回的分片参数无效');
+    }
+
+    const handle = await fs.promises.open(filePath, 'r');
+    try {
+      for (let seq = 0; seq < block_num; seq++) {
+        const chunk = Buffer.allocUnsafe(Math.min(block_size, size - seq * block_size));
+        const { bytesRead } = await handle.read(chunk);
+        if (bytesRead !== chunk.length) throw new Error('文件分片读取不完整');
+        const part = await withFeishuRetry(
+          () => file.uploadPart({ data: { upload_id, seq, size: bytesRead, file: chunk } }),
+          `${this.id}:drive.uploadPart(${seq})`,
+        ) as FeishuApiErrorData | null;
+        if (part?.code) throw part;
+      }
+    } finally {
+      await handle.close();
+    }
+
+    const finish = await file.uploadFinish({ data: { upload_id, block_num } });
+    if (finish.code) throw finish;
+    if (!finish.data?.file_token) throw new Error('云空间上传未返回 file_token');
+    return finish.data.file_token;
+  }
+
+  private async shareDriveFile(chatId: string, fileToken: string): Promise<string> {
+    const drive = this.client.drive.v1;
+    const permissions = await Promise.allSettled([
+      drive.permissionMember.create({
+        path: { token: fileToken }, params: { type: 'file', need_notification: false },
+        data: { member_type: 'openchat', member_id: chatId, perm: 'view' },
+      }),
+      drive.permissionPublic.patch({
+        path: { token: fileToken }, params: { type: 'file' },
+        data: { external_access: true, link_share_entity: 'anyone_readable' },
+      }),
+    ]);
+    for (const result of permissions) {
+      if (result.status === 'fulfilled' && !result.value.code) continue;
+      const err = result.status === 'rejected' ? result.reason : result.value;
+      console.warn(`[BotClient:${this.id}] Drive permission failed:`, formatFeishuApiError(err, 'drive'));
+    }
+    const meta = await drive.meta.batchQuery({
+      data: { request_docs: [{ doc_token: fileToken, doc_type: 'file' }], with_url: true },
+    }).catch(() => undefined);
+    return meta?.data?.metas?.[0]?.url || `https://${this.domain === 'lark' ? 'larksuite.com' : 'feishu.cn'}/file/${fileToken}`;
+  }
+
   async sendLocalFile(
     chatId: string,
     rawPath: string,
     replyToMessageId?: string,
   ): Promise<SendLocalFileResult> {
-    const check = validateSendableFilePath(rawPath, this.blockedPathPatterns);
+    const check = validateSendableFilePath(rawPath, this.blockedPathPatterns, this.maxOutboundFileBytes);
     if (!check.ok) {
       return { ok: false, error: check.reason };
     }
 
     const filePath = check.resolvedPath;
+    if (check.size <= MAX_IM_FILE_UPLOAD_BYTES) {
+      return this.sendImFile(chatId, filePath, check.isImage && check.size <= MAX_IMAGE_UPLOAD_BYTES, replyToMessageId);
+    }
+
+    const sizeMb = (check.size / (1024 * 1024)).toFixed(1);
+    let fileToken: string;
+    try {
+      fileToken = await this.uploadToDrive(filePath, check.size);
+    } catch (err) {
+      const error = `超过飞书 IM 直传 30MB 上限，云空间上传失败：${formatFeishuApiError(err, 'drive')}`;
+      if (path.extname(filePath).toLowerCase() !== '.mp4') return { ok: false, error };
+
+      let compressed: CompressedVideo | undefined;
+      try {
+        compressed = await this.compressVideoForFeishu(filePath);
+        const { size } = await fs.promises.stat(compressed.filePath);
+        if (!size || size > MAX_IM_FILE_UPLOAD_BYTES) throw new Error('压制文件为空或仍超过 30MB');
+        console.warn(`[BotClient:${this.id}] ${error}，视频已压制：${sizeMb}MB → ${(size / (1024 * 1024)).toFixed(1)}MB`);
+        return await this.sendImFile(chatId, compressed.filePath, false, replyToMessageId);
+      } catch (compressionErr) {
+        return { ok: false, error: `${error}，视频压制失败：${formatFeishuApiError(compressionErr)}` };
+      } finally {
+        try {
+          await compressed?.cleanup();
+        } catch (cleanupErr) {
+          console.warn(`[BotClient:${this.id}] Compressed video cleanup failed:`, formatFeishuApiError(cleanupErr));
+        }
+      }
+    }
+
+    try {
+      const url = await this.shareDriveFile(chatId, fileToken);
+      const ids = await this.sendMarkdownCard(chatId, [
+        `**${path.basename(filePath)}**（${sizeMb} MB）`,
+        '文件超过飞书 IM 30MB 直传上限，已无损上传至飞书云空间。',
+        `[打开 / 下载原文件](${url})`,
+      ].join('\n\n'), { replyToMessageId, template: 'blue' });
+      return { ok: true, messageId: ids[0] };
+    } catch (err) {
+      return { ok: false, error: `原文件已上传，云空间链接发送失败：${formatFeishuApiError(err)}` };
+    }
+  }
+
+  private async sendImFile(
+    chatId: string, filePath: string, asImage: boolean, replyToMessageId?: string,
+  ): Promise<SendLocalFileResult> {
     const send = async (msgType: string, content: Record<string, string>): Promise<SendLocalFileResult> => ({
       ok: true,
       messageId: await this.sendRawMessage(chatId, msgType, JSON.stringify(content), replyToMessageId),
     });
 
     try {
-      if (check.isImage && check.size <= MAX_IMAGE_UPLOAD_BYTES) {
+      if (asImage) {
         return await send('image', { image_key: await this.uploadImage(filePath) });
       }
 
