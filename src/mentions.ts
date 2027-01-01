@@ -54,6 +54,7 @@ export type FileValidationResult =
     };
 
 export type SlashCommand =
+  | { kind: 'cron'; arg: string }
   | { kind: 'help' }
   | { kind: 'status' }
   | { kind: 'projects' }
@@ -152,6 +153,15 @@ export function extractAtUserDirectives(text: string, isStreaming = false): Extr
   }).join('').trim();
 
   return { atUsers: [...atUsers.values()], atAll, cleanedText };
+}
+
+export function prependFeishuMentions(text: string, directives: Pick<ExtractedAtUsersResult, 'atUsers' | 'atAll'>): string {
+  const ids = directives.atUsers.map(user => user.userId).filter(id => /^ou_[a-zA-Z0-9]+$/.test(id));
+  if (directives.atAll) ids.push('all');
+  if (!ids.length) return text;
+  const prose = stripCodeSpans(text);
+  const tags = ids.filter(id => !prose.includes(`<at id="${id}">`)).map(id => `<at id="${id}"></at>`);
+  return [...tags, text].join('\n');
 }
 
 export function matchKnownMentions(text: string, members: ReadonlyMap<string, string>): AtUserDirective[] {
@@ -452,6 +462,8 @@ export function parseSlashCommand(text: string): SlashCommand | null {
   const arg = firstSpace === -1 ? '' : normalized.slice(firstSpace + 1).trim();
 
   switch (cmd) {
+    case '/cron':
+      return { kind: 'cron', arg };
     case '/help':
       return { kind: 'help' };
     case '/status':

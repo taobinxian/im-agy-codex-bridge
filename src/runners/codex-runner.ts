@@ -4,10 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import type { ChannelKind } from '../channels/types.js';
 import type { AppConfig } from '../config.js';
+import { bridgeContext, type BridgeContext } from './bridge-context.js';
 import type { RecentMessage } from '../state.js';
 import { runChildProcess, type RunnerProgress } from './process-utils.js';
 
-export interface CodexRunInput {
+export interface CodexRunInput extends BridgeContext {
   sessionKey: string;
   cwd: string;
   epoch: number;
@@ -150,6 +151,7 @@ export function buildCodexPrompt(input: CodexRunInput, config: AppConfig): strin
     ...(isDingTalkGroup && input.inboundMentionUserIds?.length
       ? [`[本条消息同时 @ 了以下群成员 userId: ${input.inboundMentionUserIds.join(', ')}]`] : []),
     ``,
+    ...bridgeContext(input, channel, config.stateFile),
     ...displayRules,
     ``,
     `[汇报规则]`,

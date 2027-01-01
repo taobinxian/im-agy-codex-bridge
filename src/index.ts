@@ -4,6 +4,7 @@ import { loadConfig } from './config.js';
 import { createDingTalkAgentMessenger, DingTalkBotClient } from './dingtalk/bot-client.js';
 import { BotClient, createFeishuAgentMessenger } from './feishu/bot-client.js';
 import { Orchestrator } from './orchestrator.js';
+import { BridgeScheduler } from './scheduler.js';
 import { StateStore } from './state.js';
 import { TelegramBotClient } from './telegram/bot-client.js';
 import { createWeComAgentMessenger, WeComBotClient } from './wecom/bot-client.js';
@@ -27,6 +28,7 @@ async function main(): Promise<void> {
   }
 
   const stateStore = new StateStore(config.stateFile, config.defaultCwd);
+  const scheduler = new BridgeScheduler({ stateFile: config.stateFile });
   const stopHandlers: Array<() => void | Promise<void>> = [];
   const orchestrators: Orchestrator[] = [];
   const startupLogs: string[] = [];
@@ -34,6 +36,7 @@ async function main(): Promise<void> {
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    scheduler.stop();
     console.log(`\nReceived ${signal}, shutting down active channel clients...`);
     const forceTimer = setTimeout(() => process.exit(0), 7000);
     forceTimer.unref();
@@ -63,7 +66,7 @@ async function main(): Promise<void> {
         transport, 'codex', config.codexBot.name, defaultBotId === 'codex' ? undefined : '[Codex]',
       );
       const orchestrator = new Orchestrator({
-        config, stateStore, agyBot, codexBot, singleBotMode: true, defaultBotId, disableRelay: true,
+        config, stateStore, scheduler, agyBot, codexBot, singleBotMode: true, defaultBotId, disableRelay: true,
       });
       orchestrators.push(orchestrator);
       stopHandlers.push(() => transport.stop());
@@ -81,6 +84,7 @@ async function main(): Promise<void> {
       const feishuOrchestrator = new Orchestrator({
         config,
         stateStore,
+        scheduler,
         agyBot: feishuAgy,
         codexBot: feishuCodex,
       });
@@ -117,6 +121,7 @@ async function main(): Promise<void> {
     const tgOrchestrator = new Orchestrator({
       config,
       stateStore,
+      scheduler,
       agyBot: tgAgy,
       codexBot: tgCodex,
       progressPatchIntervalMs: 3000,
@@ -162,7 +167,7 @@ async function main(): Promise<void> {
     await Promise.all(transports.map((client) => client.init()));
     if (shuttingDown) return;
     const orchestrator = new Orchestrator({
-      config, stateStore, agyBot, codexBot, singleBotMode, defaultBotId, disableRelay: singleBotMode,
+      config, stateStore, scheduler, agyBot, codexBot, singleBotMode, defaultBotId, disableRelay: singleBotMode,
       maxProgressPatches: transport.supportsCardEdit ? 120 : undefined,
       maxProgressCards: transport.supportsCardEdit ? 1 : undefined,
       finalNewMessageAfterSec: 0,
@@ -184,7 +189,7 @@ async function main(): Promise<void> {
     const transports = codexTransport ? [agyTransport, codexTransport] : [agyTransport];
     await Promise.all(transports.map((transport) => transport.init()));
     if (shuttingDown) return;
-    const orchestrator = new Orchestrator({ config, stateStore, agyBot, codexBot, singleBotMode });
+    const orchestrator = new Orchestrator({ config, stateStore, scheduler, agyBot, codexBot, singleBotMode });
     orchestrators.push(orchestrator);
     stopHandlers.push(...transports.map((transport) => () => transport.stop()));
     await Promise.all(transports.map((transport) => transport.start((msg) => orchestrator.handleIncomingMessage(msg))));
@@ -208,7 +213,7 @@ async function main(): Promise<void> {
     );
     const transports = codexTransport ? [transport, codexTransport] : [transport];
     const orchestrator = new Orchestrator({
-      config, stateStore, agyBot, codexBot, singleBotMode, defaultBotId,
+      config, stateStore, scheduler, agyBot, codexBot, singleBotMode, defaultBotId,
       disableRelay: singleBotMode || !enableRelay,
       progressPatchIntervalMs: 1500,
       maxProgressPatches: 120,
@@ -228,6 +233,7 @@ async function main(): Promise<void> {
   }
 
   if (shuttingDown) return;
+  scheduler.start();
   console.log('====================================================');
   console.log('Antigravity × Codex Multi-Channel Bridge 已启动');
   for (const line of startupLogs) {

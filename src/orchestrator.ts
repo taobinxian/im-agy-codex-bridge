@@ -16,6 +16,8 @@ import {
   extractPeerMentions,
   formatFeishuCardAtMentions,
   parseSlashCommand,
+  prependFeishuMentions,
+  stripCodeSpans,
   type AtReplacement,
   type PeerTarget,
 } from './mentions.js';
@@ -27,6 +29,8 @@ import {
   renderFriendlyErrorCard,
   renderFriendlyProgressBody,
 } from './progress.js';
+import { extractRoleDirective, formatRoleCardTitle, logStarshipRole, ROLES, type RoleCode } from './roles.js';
+import type { BridgeScheduler, ScheduledTurn } from './scheduler.js';
 import { AgyRunAbortedError, AgyRunner, type AgyRunInput, type AgyRunResult } from './runners/agy-runner.js';
 import { buildCodexSessionName, CodexRunner, type CodexRunInput, type CodexRunResult } from './runners/codex-runner.js';
 import type { ProgressStep, RunnerProgress } from './runners/process-utils.js';
@@ -46,6 +50,7 @@ export interface CodexRunnerLike {
 export interface OrchestratorDeps {
   config: AppConfig;
   stateStore: StateStore;
+  scheduler?: BridgeScheduler;
   agyBot: BotMessenger;
   codexBot: BotMessenger;
   agyRunner?: AgyRunnerLike;
@@ -133,6 +138,7 @@ export function shouldDispatchParallelWorker(input: ParallelDispatchInput): Para
 
 interface QueuedTurn extends BotTurnParams {
   queuedAt: number;
+  finishScheduled?: (messageId?: string) => void;
   // A short instruction like “做一张图” inherits the topic for matching, never for re-execution.
   parentPrompt?: string;
 }
@@ -163,6 +169,10 @@ interface BotTurnParams {
   senderOpenId?: string;
   senderKey?: string;
   inboundMentionUserIds?: string[];
+  inboundMentions?: IncomingMessage['mentions'];
+  defaultRoleCode?: RoleCode;
+  defaultCardTitle?: string;
+  turnSource?: 'chat' | 'cron';
   senderRole: 'user' | BotId;
   replyToMessageId?: string;
   replyParentId?: string;
@@ -184,6 +194,7 @@ function mergeSupplement(turn: BotTurnParams, incoming: BotTurnParams, early = f
   const label = early ? '以下是用户在任务刚启动时连续发来的同一件事的补充要求，请合并一并处理' : '用户追加补充';
   turn.prompt += `\n\n[${label}]\n${incoming.prompt}`;
   turn.inboundMentionUserIds = [...new Set([...(turn.inboundMentionUserIds ?? []), ...(incoming.inboundMentionUserIds ?? [])])];
+  turn.inboundMentions = [...(turn.inboundMentions ?? []), ...(incoming.inboundMentions ?? [])];
   turn.replyToMessageId = incoming.replyToMessageId ?? turn.replyToMessageId;
   turn.senderOpenId = incoming.senderOpenId ?? turn.senderOpenId;
 }
@@ -200,6 +211,7 @@ export class Orchestrator {
   private readonly singleBotMode: boolean;
   private readonly defaultBotId: BotId;
   private readonly disableRelay: boolean;
+  private readonly scheduler?: BridgeScheduler;
   private readonly stateStore: StateStore;
   private readonly bots: Record<BotId, BotMessenger>;
   private readonly agyRunner: AgyRunnerLike;
@@ -235,6 +247,8 @@ export class Orchestrator {
       agy: deps.agyBot,
       codex: deps.codexBot,
     };
+    this.scheduler = deps.scheduler;
+    this.scheduler?.register(this.channel, this.bots, this);
     this.agyRunner = deps.agyRunner ?? new AgyRunner(deps.config);
     this.codexRunner = deps.codexRunner ?? new CodexRunner(deps.config);
     this.listProjects = deps.listProjects ?? listCodexProjectRoots;
@@ -391,7 +405,7 @@ export class Orchestrator {
       return;
     }
 
-    if (!msg.text) {
+    if (!msg.text.trim()) {
       return;
     }
 
@@ -432,7 +446,7 @@ export class Orchestrator {
       if (this.markAndCheckDuplicate(`slash:${msg.messageId}`)) {
         return;
       }
-      if ((slash.kind === 'stop' || slash.kind === 'reset') && msg.createdAtMs !== undefined) {
+      if ((slash.kind === 'stop' || slash.kind === 'reset' || slash.kind === 'cron') && msg.createdAtMs !== undefined) {
         const ageMs = Date.now() - msg.createdAtMs;
         if (ageMs > this.staleControlMaxAgeMs) {
           console.warn(
@@ -447,6 +461,14 @@ export class Orchestrator {
 
     if (this.markAndCheckDuplicate(`msg:${msg.messageId}:${targetBot}`)) {
       return;
+    }
+
+    if (this.scheduler && !this.markAndCheckDuplicate(`ack:${msg.messageId}`)) {
+      // A second Feishu bot may see the other bot's @name before the slash command.
+      const commandText = text.replace(/^@\S+\s+/, '');
+      if (!commandText.startsWith('/') && !agentCommand) {
+        this.scheduler.acknowledgeUserActivity(msg.chatId, msg.senderOpenId, this.channel);
+      }
     }
 
     const passiveSenderName =
@@ -491,6 +513,7 @@ export class Orchestrator {
       senderUserId: msg.senderUserId,
       senderOpenId: msg.senderOpenId,
       senderKey,
+      inboundMentions: msg.mentions.filter(m => m.openId && m.openId !== this.bots.agy.openId && m.openId !== this.bots.codex.openId),
       inboundMentionUserIds: msg.mentions.map((m) => m.openId).filter((id): id is string => Boolean(id)),
       senderRole: 'user',
       replyToMessageId: msg.messageId,
@@ -512,6 +535,21 @@ export class Orchestrator {
     const session = this.stateStore.getSession(sessionKey);
 
     switch (command.kind) {
+      case 'cron': {
+        let text: string;
+        let template: MarkdownCardOptions['template'] = 'blue';
+        try {
+          if (!this.scheduler) throw new Error('当前未启用定时督办');
+          text = await this.scheduler.command(msg.chatId, this.channel, command.arg);
+        } catch (err) {
+          text = err instanceof Error ? err.message : '定时督办操作失败';
+          template = 'orange';
+        }
+        this.markSentMessageIds(await responder.sendMarkdownCard(msg.chatId, text, {
+          replyToMessageId: msg.messageId, title: '定时督办', template,
+        }));
+        return;
+      }
       case 'help': {
         const text = [
           ...(this.singleBotMode ? [
@@ -527,6 +565,7 @@ export class Orchestrator {
             `- \`@${this.bots.codex.displayName} <任务>\`：直接让 Codex 在当前目录执行编程/分析任务`,
           ]),
           `- \`/status\`：查看当前群工作目录、会话 ID 与运行状态`,
+          `- \`/cron list\` 查看定时督办（启用 ${this.scheduler?.activeCount(msg.chatId, this.channel) ?? 0} 条），\`/cron runs|pause|resume|run|del S1\` 查看记录、暂停、恢复、立即执行或取消`,
           `- \`/projects\`：列出 ChatGPT.app / Codex 已注册项目目录`,
           `- \`/cwd <目录或编号>\`：切换当前群的工作目录`,
           `- \`/reset\`：重置当前群的 Antigravity 与 Codex 会话上下文`,
@@ -564,6 +603,7 @@ export class Orchestrator {
         };
         const codexModelLabel = `${this.config.codexModel ?? 'default'}[${this.config.codexReasoningEffort ?? 'default'}]`;
         const text = [
+          `- **定时督办**：启用 ${this.scheduler?.activeCount(msg.chatId, this.channel) ?? 0} 条，使用 \`/cron\` 查看`,
           `- **工作目录 (cwd)**：\`${session.cwd}\``,
           `- **会话粒度**：\`${this.config.sessionScope}\` (\`${sessionKey}\`)`,
           botStatus('agy', `model: \`${this.config.agyModel ?? 'default'}\` | conversation: \`${session.agyConversationId ?? '未开始'}\``),
@@ -659,7 +699,7 @@ export class Orchestrator {
       case 'reset': {
         for (const [key, queue] of this.queues) {
           if (queue[0].sessionKey !== sessionKey) continue;
-          queue.splice(1);
+          for (const pending of queue.splice(1)) pending.finishScheduled?.();
           const turn = this.activeTurns.get(key);
           if (turn) {
             turn.abortReason = 'user-stop';
@@ -733,7 +773,7 @@ export class Orchestrator {
     const openId = params.senderOpenId?.trim();
     if (!openId) return markdown;
     const openingTag = `<at id="${openId}">`;
-    return markdown.trimStart().startsWith(openingTag) ? markdown : `${openingTag}</at>\n${markdown}`;
+    return stripCodeSpans(markdown).includes(openingTag) ? markdown : `${openingTag}</at>\n${markdown}`;
   }
 
   private sendQueueNotice(params: BotTurnParams, text: string): void {
@@ -842,20 +882,40 @@ export class Orchestrator {
     void this.drainQueue(effectiveQueueKey, pending);
   }
 
+  enqueueScheduledTurn(params: ScheduledTurn): Promise<string> {
+    if (this.shuttingDown) return Promise.reject(new Error('桥接服务正在关闭'));
+    const sessionKey = this.getSessionKey(params);
+    // Serialize scheduled turns independently so they never merge with a user's follow-up.
+    const key = `${params.targetBot}:${sessionKey}:cron`;
+    const queue = this.queues.get(key) ?? [];
+    return new Promise((resolve, reject) => {
+      queue.push({
+        ...params, sessionKey, senderName: '定时督办', senderRole: 'user', hopCount: 0, queuedAt: Date.now(),
+        finishScheduled: id => id === undefined ? reject(new Error('定时回合失败或中断')) : resolve(id),
+      });
+      if (queue.length === 1) {
+        this.queues.set(key, queue);
+        void this.drainQueue(key, queue);
+      }
+    });
+  }
+
   private async drainQueue(key: string, queue: QueuedTurn[]): Promise<void> {
     while (queue.length && !this.shuttingDown) {
+      let messageId: string | undefined;
       try {
-        await this.executeBotTurn(queue[0], key);
+        messageId = await this.executeBotTurn(queue[0], key);
       } catch (err) {
         console.error(`[Orchestrator] Queue error for ${key}:`, err);
       } finally {
-        queue.shift();
+        queue.shift()?.finishScheduled?.(messageId);
       }
     }
+    for (const pending of queue) pending.finishScheduled?.();
     this.queues.delete(key);
   }
 
-  private async executeBotTurn(params: QueuedTurn, activeKey: string): Promise<void> {
+  private async executeBotTurn(params: QueuedTurn, activeKey: string): Promise<string | undefined> {
     const bot = this.bots[params.targetBot];
     const supportsCardEdit = bot.supportsCardEdit !== false;
     const appendOnlyProgress = supportsCardEdit && Boolean(bot.appendOnlyCardStream);
@@ -863,7 +923,7 @@ export class Orchestrator {
     const peerBotId: BotId = params.targetBot === 'agy' ? 'codex' : 'agy';
     const session = this.stateStore.getSession(params.sessionKey);
     const startedAt = Date.now();
-    const isParallelFresh = Boolean(params.ephemeralSession && !params.overrideAgyConversationId && !params.overrideCodexSessionKey);
+    const isParallelFresh = Boolean(params.turnSource !== 'cron' && params.ephemeralSession && !params.overrideAgyConversationId && !params.overrideCodexSessionKey);
     const initialAppendOnlyText = isParallelFresh
       ? '> ✨ **已收到，已为你开启独立会话并行处理中** · 发送 `/stop` 可随时取消'
       : APPEND_ONLY_INITIAL_PROGRESS;
@@ -888,6 +948,18 @@ export class Orchestrator {
     };
     this.activeTurns.set(activeKey, activeTurn);
     const withSenderMention = (markdown: string) => this.withFeishuGroupSenderMention(markdown, activeTurn);
+
+    let role = extractRoleDirective('');
+    const cardStyle = (fallback: MarkdownCardOptions['template']): MarkdownCardOptions => {
+      const code = role.roleCode ?? params.defaultRoleCode;
+      if (!code) return { template: fallback };
+      const title = role.cardTitle ?? params.defaultCardTitle ?? formatRoleCardTitle(code);
+      // These transports use template colors as stream control signals.
+      if (this.channel === 'dingtalk' || this.channel === 'wecom') {
+        return fallback === 'wathet' ? { template: fallback } : { title, template: fallback };
+      }
+      return { title, template: ROLES[code].template };
+    };
 
     const toolEvents: string[] = [];
     let statusLine = '';
@@ -960,10 +1032,10 @@ export class Orchestrator {
           if (finished) return;
           await bot.updateMarkdownCard(oldId, body, {
             footer: `📌 前 ${duration} 进度已归档，最新实时进度见下方续卡`,
-            template: 'grey',
+            ...cardStyle('grey'),
           }).catch(() => false);
           if (finished) return;
-          const nextIds = await bot.sendMarkdownCard(params.chatId, body, { footer, template: 'wathet' });
+          const nextIds = await bot.sendMarkdownCard(params.chatId, body, { footer, ...cardStyle('wathet') });
           this.markSentMessageIds(nextIds);
           if (!nextIds[0]) {
             onRotationFailure();
@@ -1005,12 +1077,12 @@ export class Orchestrator {
                 if (finished) return;
                 await bot
                   .updateMarkdownCard(oldId, oldBody, {
-                    template: 'grey',
+                    ...cardStyle('grey'),
                   })
                   .catch(() => false);
                 if (finished) return;
                 const nextIds = await bot.sendMarkdownCard(params.chatId, freshBody, {
-                  template: 'wathet',
+                  ...cardStyle('wathet'),
                 });
                 this.markSentMessageIds(nextIds);
                 if (nextIds[0]) {
@@ -1043,7 +1115,7 @@ export class Orchestrator {
               .then(async () => {
                 if (finished) return;
                 await bot.updateMarkdownCard(targetId, capBody, {
-                  template: 'wathet',
+                  ...cardStyle('wathet'),
                 });
               })
               .catch(() => undefined);
@@ -1069,7 +1141,7 @@ export class Orchestrator {
         inFlightPatch = inFlightPatch
           .then(async () => {
             if (finished) return;
-            const ok = await bot.updateMarkdownCard(targetId, next.text, { template: 'wathet' });
+            const ok = await bot.updateMarkdownCard(targetId, next.text, cardStyle('wathet'));
             if (!ok) {
               patchDisabled = true;
             }
@@ -1119,7 +1191,7 @@ export class Orchestrator {
               if (finished) return;
               await bot.updateMarkdownCard(targetId, body, {
                 footer: capFooter,
-                template: 'wathet',
+                ...cardStyle('wathet'),
               });
             })
             .catch(() => undefined);
@@ -1138,7 +1210,7 @@ export class Orchestrator {
       inFlightPatch = inFlightPatch
         .then(async () => {
           if (finished) return;
-          const ok = await bot.updateMarkdownCard(targetId, body, { footer, template: 'wathet' });
+          const ok = await bot.updateMarkdownCard(targetId, body, { footer, ...cardStyle('wathet') });
           if (ok) consecutivePatchFailures = 0;
           else onPatchFailure();
         })
@@ -1203,8 +1275,9 @@ export class Orchestrator {
           changed = true;
         }
       }
-      if (typeof update.partialText === 'string' && update.partialText !== partialText) {
-        partialText = update.partialText;
+      if (typeof update.partialText === 'string') {
+        role = extractRoleDirective(update.partialText, true);
+        partialText = role.cleanedText;
         changed = true;
       }
       if (changed) {
@@ -1229,12 +1302,12 @@ export class Orchestrator {
           const initIds = appendOnlyProgress
             ? await bot.sendMarkdownCard(params.chatId, initialAppendOnlyText, {
                 replyToMessageId: params.replyToMessageId,
-                template: 'wathet',
+                ...cardStyle('wathet'),
               })
             : await bot.sendMarkdownCard(params.chatId, withSenderMention(initialText), {
                 replyToMessageId: params.replyToMessageId,
                 footer: `⏱️ 已用时 ${formatElapsedDuration(0)} · 发送 \`/stop\` 可取消`,
-                template: 'wathet',
+                ...cardStyle('wathet'),
               });
           this.markSentMessageIds(initIds);
           progressMsgId = initIds[0];
@@ -1260,7 +1333,7 @@ export class Orchestrator {
           if (this.shuttingDown) return;
           if (progressMsgId && supportsCardEdit && restarting()) {
             const body = appendOnlyLog?.appendMergeNotice() ?? '📎 已合并后续补充内容，正在一并处理...';
-            await bot.updateMarkdownCard(progressMsgId, withSenderMention(body), { template: 'wathet' }).catch(() => false);
+            await bot.updateMarkdownCard(progressMsgId, withSenderMention(body), cardStyle('wathet')).catch(() => false);
             lastPatchAt = Date.now();
             patchPending = false;
           }
@@ -1277,12 +1350,15 @@ export class Orchestrator {
           prompt: activeTurn.prompt,
           senderName: params.senderName,
           senderUserId: params.senderUserId,
+          chatId: params.chatId,
+          senderOpenId: activeTurn.senderOpenId,
+          inboundMentions: activeTurn.inboundMentions,
           inboundMentionUserIds: activeTurn.inboundMentionUserIds,
           channel: this.channel,
           chatType: params.chatType,
           orgCorpId: params.orgCorpId,
-          disableRelay: this.disableRelay,
-          recentMessages: session.recentMessages,
+          disableRelay: this.disableRelay || params.turnSource === 'cron',
+          recentMessages: params.turnSource === 'cron' ? [] : session.recentMessages,
           signal,
           onProgress: (update: RunnerProgress) => {
             if (!signal.aborted) onProgress(update);
@@ -1334,7 +1410,8 @@ export class Orchestrator {
       activeTurn.controller.signal.throwIfAborted();
 
       const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
-      const { files: fileDirectives, cleanedText: textWithoutFiles } = extractFileDirectives(rawReply);
+      role = extractRoleDirective(rawReply);
+      const { files: fileDirectives, cleanedText: textWithoutFiles } = extractFileDirectives(role.cleanedText);
       const atDirectives = extractAtUserDirectives(textWithoutFiles);
 
       const peerTarget: PeerTarget = {
@@ -1346,11 +1423,16 @@ export class Orchestrator {
       const displayMarkdown =
         atDirectives.cleanedText || (fileDirectives.length > 0 ? '📎 已生成附件，见下方文件：' : '（已完成）');
       const replacements = this.getAtReplacements();
-      const formattedMarkdown = withSenderMention(
-        bot.formatAtMentions
-          ? bot.formatAtMentions(displayMarkdown, replacements)
-          : formatFeishuCardAtMentions(displayMarkdown, replacements),
-      );
+      let body = bot.formatAtMentions
+        ? bot.formatAtMentions(displayMarkdown, replacements)
+        : formatFeishuCardAtMentions(displayMarkdown, replacements);
+      if (this.channel === 'feishu' && params.chatType === 'group') {
+        body = prependFeishuMentions(body, {
+          atUsers: atDirectives.atUsers.filter(user => user.userId !== activeTurn.senderOpenId?.trim()),
+          atAll: atDirectives.atAll,
+        });
+      }
+      const formattedMarkdown = withSenderMention(body);
       const chunks = chunkMessage(formattedMarkdown, maxChunkChars);
       const duration = formatElapsedDuration(elapsedSec);
       const footer = `✅ 完成 · 用时 ${duration}`;
@@ -1363,14 +1445,14 @@ export class Orchestrator {
       if (supportsCardEdit && progressMsgId && chunks.length > 0 && !shouldSendFreshFinal) {
         const patched = await bot.updateMarkdownCard(progressMsgId, chunks[0], {
           footer: chunks.length === 1 ? footer : undefined,
-          template: 'blue',
+          ...cardStyle('blue'),
         });
         if (patched) {
           sentIds.push(progressMsgId);
           for (let i = 1; i < chunks.length; i += 1) {
             const extraIds = await bot.sendMarkdownCard(params.chatId, chunks[i], {
               footer: i === chunks.length - 1 ? footer : undefined,
-              template: 'blue',
+              ...cardStyle('blue'),
             });
             sentIds.push(...extraIds);
           }
@@ -1378,7 +1460,7 @@ export class Orchestrator {
           const fallbackIds = await bot.sendMarkdownCard(params.chatId, formattedMarkdown, {
             replyToMessageId: activeTurn.replyToMessageId,
             footer,
-            template: 'blue',
+            ...cardStyle('blue'),
           });
           sentIds.push(...fallbackIds);
         }
@@ -1386,14 +1468,14 @@ export class Orchestrator {
         const newIds = await bot.sendMarkdownCard(params.chatId, formattedMarkdown, {
           replyToMessageId: activeTurn.replyToMessageId,
           footer,
-          template: 'blue',
+          ...cardStyle('blue'),
         });
         sentIds.push(...newIds);
         if (supportsCardEdit && progressMsgId) {
           void bot
             .updateMarkdownCard(progressMsgId, withSenderMention('✅ 执行完成，完整结果已发送至下方新消息。'), {
               footer: `⏱️ 用时 ${duration}`,
-              template: 'green',
+              ...cardStyle('green'),
             })
             .catch(() => undefined);
         }
@@ -1444,6 +1526,10 @@ export class Orchestrator {
       }
 
       if (activeTurn.controller.signal.aborted) return;
+      const roleCode = role.roleCode ?? params.defaultRoleCode;
+      if (this.channel === 'feishu' && roleCode && !sentIds.length) throw new Error('飞书未返回投递消息 ID');
+      if (roleCode) logStarshipRole(roleCode, params);
+      if (params.turnSource === 'cron') return sentIds[0] ?? '';
       await this.stateStore.appendMessage(params.sessionKey, {
         senderName: bot.displayName,
         senderRole: params.targetBot,
