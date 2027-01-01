@@ -7,13 +7,15 @@ LATEST_TAR_URL="https://github.com/${REPO_SLUG}/releases/latest/download/im-agy-
 MAIN_TAR_URL="https://github.com/${REPO_SLUG}/archive/refs/heads/main.tar.gz"
 
 if ! command -v node >/dev/null 2>&1; then
-  echo "Error: Node.js >= 20 is required but not found on PATH." >&2
+  echo "Error: Node.js >= 22.13 is required but not found on PATH." >&2
   exit 1
 fi
 
-NODE_MAJOR="$(node -p "process.versions.node.split('.')[0]")"
-if [[ "${NODE_MAJOR}" -lt 20 ]]; then
-  echo "Error: Node.js >= 20 is required (found v$(node -v))." >&2
+if ! node -e '
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  process.exit(major > 22 || (major === 22 && minor >= 13) ? 0 : 1);
+'; then
+  echo "Error: Node.js >= 22.13 is required (found $(node -v))." >&2
   exit 1
 fi
 

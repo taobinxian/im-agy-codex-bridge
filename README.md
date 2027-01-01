@@ -28,7 +28,7 @@ The bridge dispatches group handoffs locally, deduplicates by message ID, and ca
 
 ## Installation
 
-Requires **Node.js >= 20**, `agy`, and `acpx`.
+Requires **Node.js >= 22.13**, `agy`, and `acpx`.
 
 ### Option 1: One-Command Install (Recommended)
 

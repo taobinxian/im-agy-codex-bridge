@@ -54,6 +54,7 @@ function setup(t: TestContext, reply = '收到') {
       await new Promise(resolve => setImmediate(resolve));
       return { replyText: reply };
     } } });
+  t.after(() => orchestrator.shutdown());
   let seq = 0;
   const send = (text: string, overrides?: Partial<IncomingMessage>) => orchestrator.handleIncomingMessage({
     chatId: 'room', chatType: 'group', botId: 'agy', senderType: 'user', senderOpenId: 'ou_abc',
@@ -79,15 +80,19 @@ test('角色只解析正文开头与独立行，保留代码示例并隐藏流�
   assert.equal(formatRoleCardTitle('P05', '字'.repeat(30) + '\n更多'), '🔍 P05 明镜 · ' + '字'.repeat(24));
 });
 
-test('飞书进度和终卡显示工位，真实点名去重，提示词只列真人，日志不含正文', async t => {
+test('飞书进度和终卡显示工位，真实点名去重，提示词只列真人，日志不含正文', { timeout: 5000 }, async t => {
   const { send, cards, inputs, config } = setup(t, '[ROLE:P05:到点查岗]\n机密正文\n[AT_USER:ou_xyz:小明]\n[AT_USER:ou_abc:本人]\n[AT_USER:bad:无效]\n[AT_ALL]');
-  const log = t.mock.method(console, 'log', () => {});
+  const roleLog = new Promise<string>(resolve => {
+    t.mock.method(console, 'log', (message: unknown) => {
+      if (typeof message === 'string' && message.includes('[StarshipRole]')) resolve(message);
+    });
+  });
   await send('查岗');
-  await t.waitFor(() => assert.ok(log.mock.calls.some(c => String(c.arguments[0]).includes('[StarshipRole]'))));
+  const line = await roleLog;
+  await new Promise(r => setImmediate(r));
   assert.ok(cards.every(c => !/\[ROL|\[AT_/.test(c.text)));
   assert.ok(cards.filter(c => c.opts?.title === '🔍 P05 明镜 · 到点查岗' && c.opts.template === 'orange').length >= 2);
   assert.equal(cards.at(-1)?.text, '<at id="ou_abc"></at>\n<at id="ou_xyz"></at>\n<at id="all"></at>\n机密正文');
-  const line = log.mock.calls.find(c => String(c.arguments[0]).includes('[StarshipRole]'))!.arguments[0];
   assert.match(line, /role=P05 bot=agy source=chat chat=room \(group\) title=/);
   assert.doesNotMatch(line, /机密正文/);
   for (const prompt of [buildAgyPrompt(inputs[0], config), buildCodexPrompt({ ...inputs[0], senderRole: 'user', epoch: 1, sessionKey: 'room' }, config)]) {

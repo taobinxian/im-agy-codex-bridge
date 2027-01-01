@@ -119,9 +119,9 @@ async function runSetupWizard(): Promise<void> {
     return;
   }
 
-  const majorNode = Number.parseInt(process.versions.node.split('.')[0] ?? '0', 10);
-  if (majorNode < 20) {
-    throw new Error(`Node.js >= 20 is required (current: ${process.versions.node}).`);
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  if (major < 22 || (major === 22 && minor < 13)) {
+    throw new Error(`Node.js >= 22.13 is required (current: ${process.versions.node}).`);
   }
 
   const projectDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');

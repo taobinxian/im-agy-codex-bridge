@@ -14,7 +14,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - run: npm ci
@@ -27,6 +27,7 @@ jobs:
           tar -tzf release/im-agy-codex-bridge-v0.0.0-ci.tar.gz | grep -q "plugin.json"
           tar -tzf release/im-agy-codex-bridge-v0.0.0-ci.tar.gz | grep -q "dist/index.js"
           tar -tzf release/im-agy-codex-bridge-v0.0.0-ci.tar.gz | grep -q "dist/scripts/setup.js"
+          tar -tzf release/im-agy-codex-bridge-v0.0.0-ci.tar.gz | grep -q "dist/scripts/bridge-cron.js"
           tar -tzf release/im-agy-codex-bridge-v0.0.0-ci.tar.gz | grep -q "node_modules/@larksuiteoapi"
           if tar -tzf release/im-agy-codex-bridge-v0.0.0-ci.tar.gz | grep -qE '(\.env$|^(\./)?data/|dist/test/)'; then
             echo "Unexpected private or test file in release archive"
