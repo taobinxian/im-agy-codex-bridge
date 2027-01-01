@@ -87,15 +87,21 @@ bash scripts/install-launchd.sh --uninstall
 
 Adapt `scripts/im-agy-codex-bridge.service.example` to `~/.config/systemd/user/im-agy-codex-bridge.service`, then run `systemctl --user daemon-reload && systemctl --user enable --now im-agy-codex-bridge`.
 
-## 5. In-Chat Operations & Security
+## 5. In-Chat Operations, Multi-Role Badges & Scheduled Supervision
 
 - **Slash commands** (executed once across both bots via shared `message_id` dedup):
   - `/help` — Show collaboration guide and commands
-  - `/status` — Show current `cwd`, `agyConversationId`, Codex session name, and queue counts
+  - `/status` — Show current `cwd`, `agyConversationId`, Codex session name, queue counts, and active scheduled supervision count
+  - `/cron` (or `/cron list | runs <S#> | pause <S#> | resume <S#> | del <S#> [reason] | run <S#>`) — Manage persistent SQLite scheduled reminders and supervision checks in the current chat (`data/scheduler.db`)
   - `/projects` — List project roots discovered in `~/.codex/state_5.sqlite`
   - `/cwd <index-or-path>` — Switch working directory and start a fresh Codex session epoch
   - `/reset` — Clear Antigravity conversation ID, recent context, and rotate Codex session epoch
   - `/stop` — Abort running tasks for both bots in the current chat/thread
+- **Starship role badges & mentions**:
+  - Replies starting with `[ROLE:P01]`..`[ROLE:P07]` (or `[ROLE:P05:到点查岗]`) outside code blocks automatically render the corresponding Starship workstation header and color template on Feishu Card 2.0 and emit `[StarshipRole]` telemetry for the Starship dashboard.
+  - On Feishu and DingTalk group chats, `[AT_USER:<openId/userId>:<姓名>]` (or `[AT_ALL]`) outside code blocks renders native `@` mentions.
+- **Persistent CLI scheduler (`dist/scripts/bridge-cron.js`)**:
+  - Agents running in headless bridge mode must never block on in-turn `schedule()`; use `node dist/scripts/bridge-cron.js <create|list|runs|pause|resume|cancel|delete|probe> ...` against `data/scheduler.db` (polled every 15s without restarting the daemon).
 - **File delivery security**: `[SEND_FILE:/abs/path]` and `[SEND_IMAGE:/abs/path]` automatically block `.env`, `.ssh`, `.gnupg`, `.aws`, `.npmrc`, `.pypirc`, `id_rsa`/`id_ed25519`, `clientSecret`, and any custom `BLOCKED_PATH_PATTERNS` configured in `.env`. Never print `.env` contents when inspecting config.
 
 ## 6. Troubleshooting
