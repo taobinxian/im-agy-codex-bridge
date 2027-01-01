@@ -35,6 +35,7 @@ import { AgyRunAbortedError, AgyRunner, type AgyRunInput, type AgyRunResult } fr
 import { buildCodexSessionName, CodexRunner, type CodexRunInput, type CodexRunResult } from './runners/codex-runner.js';
 import type { ProgressStep, RunnerProgress } from './runners/process-utils.js';
 import { listCodexProjectRoots, type RecentMessage, StateStore } from './state.js';
+import { archiveUserUtterance } from './user-utterance-archive.js';
 
 export type { BotMessenger, MarkdownCardOptions, SendLocalFileResult, SendMarkdownCardOptions };
 
@@ -463,6 +464,12 @@ export class Orchestrator {
       return;
     }
 
+    const addressed = msg.chatType === 'p2p' || msg.mentionedSelf || agentCommand || agentMention;
+    const archive = this.config.userArchiveDir && addressed
+      ? archiveUserUtterance(this.config, msg, () => this.markAndCheckDuplicate(`archive:${msg.messageId}`))
+          .catch(err => console.warn('[UserArchive] Write failed:', err))
+      : undefined;
+
     if (this.scheduler && !this.markAndCheckDuplicate(`ack:${msg.messageId}`)) {
       // A second Feishu bot may see the other bot's @name before the slash command.
       const commandText = text.replace(/^@\S+\s+/, '');
@@ -485,7 +492,7 @@ export class Orchestrator {
           timestamp: new Date().toISOString(),
         });
       }
-      return;
+      return archive;
     }
 
     // Snapshot before append so the incoming prompt cannot match itself.
@@ -521,6 +528,7 @@ export class Orchestrator {
       replyRootId: msg.rootId,
       hopCount: 0,
     }, recentMessages);
+    return archive;
   }
 
   private async handleSlashCommand(

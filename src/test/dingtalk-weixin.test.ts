@@ -563,12 +563,14 @@ test('DingTalk keeps pictures in rich text order, including repeated nodes, and 
 });
 
 test('DingTalk delivers voice with or without recognition and video with media metadata', async (t) => {
-  const { receive, inboundDir } = await inboundDingStream(t, (code) =>
+  const { receive, inboundDir, messages } = await inboundDingStream(t, (code) =>
     new Response(code === 'video' ? '0000ftypisom' : 'OggS'));
   for (const recognition of ['听写内容', '']) {
     const audio = await receive('audio', { downloadCode: 'voice', recognition, duration: 3000 });
     const [file] = fs.readdirSync(inboundDir);
     assert.equal(path.extname(file), '.ogg');
+    assert.equal(messages.at(-1)?.rawUserText, recognition);
+    assert.deepEqual(messages.at(-1)?.rawAudioFiles, [{ filePath: path.join(inboundDir, file), durationText: '3秒' }]);
     assert.equal(audio, [recognition, '[钉钉语音] ' + path.join(inboundDir, file) + ' (3秒)'].filter(Boolean).join('\n\n'));
   }
   const video = await receive('video', { downloadCode: 'video', videoType: 'mp4', duration: 6000 });

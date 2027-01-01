@@ -24,7 +24,9 @@ export function normalizeWeixinMessage(raw: WeixinMessage, botId: BotId): Incomi
   const userId = raw.from_user_id;
   const itemText = (item?: WeixinMessageItem) =>
     item?.type === 1 ? item.text_item?.text : item?.type === 3 ? item.voice_item?.text : undefined;
-  const text = (raw.item_list ?? []).flatMap((item) => {
+  const items = raw.item_list ?? [];
+  const rawUserText = items.map(itemText).filter((value) => value?.trim()).join('\n').trim();
+  const text = items.flatMap((item) => {
     const quote = itemText(item.ref_msg?.message_item) || item.ref_msg?.title;
     return [itemText(item), quote?.trim() ? `[引用] ${quote.trim()}` : undefined];
   }).filter((value) => value?.trim()).join('\n').trim();
@@ -42,6 +44,7 @@ export function normalizeWeixinMessage(raw: WeixinMessage, botId: BotId): Incomi
     senderType: 'user',
     messageType: 'text',
     text,
+    ...(rawUserText !== text && { rawUserText }),
     mentionedSelf: true,
     mentions: [],
   };

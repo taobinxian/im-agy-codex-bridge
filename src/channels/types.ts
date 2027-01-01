@@ -27,6 +27,9 @@ export interface IncomingMessage {
   senderDisplayName?: string;
   messageType: string;
   text: string;
+  // Current utterance before quotes and attachment descriptions. Empty means no user text.
+  rawUserText?: string;
+  rawAudioFiles?: Array<{ filePath: string; durationText?: string }>;
   mentionedSelf: boolean;
   mentions: IncomingMention[];
 }

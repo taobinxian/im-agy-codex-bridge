@@ -881,7 +881,9 @@ export class BotClient implements BotMessenger {
     return (await cached.names).get(openId) ?? `群成员(${openId.slice(-6)})`;
   }
 
-  private async describeResources(messageId: string, resources: FeishuInboundResource[]): Promise<string[]> {
+  private async describeResources(
+    messageId: string, resources: FeishuInboundResource[], current?: IncomingMessage,
+  ): Promise<string[]> {
     const lines: string[] = [];
     for (const resource of resources) {
       const label = inboundLabels[resource.kind];
@@ -889,6 +891,9 @@ export class BotClient implements BotMessenger {
       try {
         const filePath = await this.downloadInboundResource(messageId, resource);
         const duration = resource.durationMs ? formatElapsedDuration(resource.durationMs / 1000) : '';
+        if (current && resource.kind === 'audio') {
+          (current.rawAudioFiles ??= []).push({ filePath, durationText: duration });
+        }
         const details = [fileName, duration].filter(Boolean).join(', ');
         lines.push(`[飞书${label}] ${filePath}${details ? ` (${details})` : ''}`);
       } catch (err) {
@@ -1023,7 +1028,7 @@ export class BotClient implements BotMessenger {
         });
       } else if (mentionedSelf && resources.length) {
         if (groupKey) this.markMediaConsumed(normalized.messageId);
-        const lines = await this.describeResources(normalized.messageId, resources);
+        const lines = await this.describeResources(normalized.messageId, resources, normalized);
         normalized.text = [normalized.text, ...lines].filter(Boolean).join('\n\n').trim();
       } else if (groupKey && needsContext && !hasQuotedMedia) {
         await this.prependPrecedingMedia(normalized, groupKey);
@@ -1091,6 +1096,7 @@ export class BotClient implements BotMessenger {
       senderUserId: data.sender?.sender_id?.user_id,
       messageType,
       text: text.trim(),
+      rawUserText: text.trim(),
       mentionedSelf,
       mentions,
     };

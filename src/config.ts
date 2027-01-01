@@ -124,6 +124,9 @@ export interface AppConfig {
   allowedChatIds: Set<string>;
   allowedUserUnionIds: Set<string>;
   groupName: string;
+  userArchiveDir?: string;
+  userArchiveSenderIds?: Set<string>;
+  userArchiveTimezone?: string;
   ownerOpenId?: string;
   ownerMobile?: string;
   ownerEmail?: string;
@@ -481,6 +484,10 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
 
   const rawDefaultCwd = (process.env.DEFAULT_CWD ?? '').trim();
   const defaultCwd = path.resolve(rawDefaultCwd ? expandHomeDir(rawDefaultCwd) : os.homedir());
+  const ownerOpenId = process.env.OWNER_OPEN_ID?.trim() || undefined;
+  const archiveDir = process.env.USER_ARCHIVE_DIR?.trim();
+  const userArchiveSenderIds = parseCsvSet(process.env.USER_ARCHIVE_SENDER_IDS);
+  if (!userArchiveSenderIds.size && ownerOpenId) userArchiveSenderIds.add(ownerOpenId);
   const stateFileRaw = (process.env.STATE_FILE ?? './data/state.json').trim();
   const stateFile = path.resolve(expandHomeDir(stateFileRaw));
   const weixinFiles = [
@@ -519,7 +526,10 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     allowedChatIds: parseCsvSet(process.env.ALLOWED_CHAT_IDS),
     allowedUserUnionIds: parseCsvSet(process.env.ALLOWED_USER_UNION_IDS),
     groupName: (process.env.GROUP_NAME ?? 'Antigravity × Codex Collaboration').trim() || 'Antigravity × Codex Collaboration',
-    ownerOpenId: process.env.OWNER_OPEN_ID?.trim() || undefined,
+    ownerOpenId,
+    userArchiveDir: archiveDir ? path.resolve(expandHomeDir(archiveDir)) : undefined,
+    userArchiveSenderIds,
+    userArchiveTimezone: process.env.USER_ARCHIVE_TIMEZONE?.trim() || 'Asia/Shanghai',
     ownerMobile: process.env.OWNER_MOBILE?.trim() || undefined,
     ownerEmail: process.env.OWNER_EMAIL?.trim() || undefined,
     agyBin: resolveBinaryPath(process.env.AGY_BIN, 'agy', ['/opt/homebrew/bin', '/usr/local/bin']),

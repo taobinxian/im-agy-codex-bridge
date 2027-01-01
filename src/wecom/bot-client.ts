@@ -57,6 +57,7 @@ export function normalizeWeComFrame(
       (!afterMention || /^[\s:：,，]/.test(afterMention))) {
     text = afterMention.replace(/^[\s:：,，]+/, '');
   }
+  const rawUserText = text;
   const quote = body.quote && extractText(body.quote).trim();
   if (quote) text = [text, `[引用] ${quote}`].filter(Boolean).join('\n\n');
   if (!text) return null;
@@ -73,6 +74,7 @@ export function normalizeWeComFrame(
     senderOpenId: userId,
     messageType: body.msgtype,
     text,
+    ...(quote && { rawUserText }),
     mentionedSelf: true,
     mentions: [],
   };

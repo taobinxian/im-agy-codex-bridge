@@ -305,6 +305,7 @@ export class DingTalkBotClient implements BotMessenger {
     const parsed = parseRobotMessage(raw, this.id, this.displayName);
     if (!parsed) return;
     const { msg, parts } = parsed;
+    msg.rawUserText = msg.text;
     const lines: string[] = [];
     for (const part of parts) {
       if (typeof part === 'string') {
@@ -316,6 +317,9 @@ export class DingTalkBotClient implements BotMessenger {
       try {
         const saved = await this.downloadInboundResource(msg.messageId, robotCode, part);
         const duration = part.duration && part.duration > 0 ? formatElapsedDuration(part.duration / 1000) : '';
+        if (part.kind === 'audio') {
+          (msg.rawAudioFiles ??= []).push({ filePath: saved.filePath, durationText: duration });
+        }
         const details = [name || saved.fileName, duration].filter(Boolean).join(', ');
         lines.push(`[钉钉${label}] ${saved.filePath}${details ? ` (${details})` : ''}`);
       } catch (err) {

@@ -181,6 +181,7 @@ export function normalizeTelegramUpdate(
     senderDisplayName,
     messageType: msg.text !== undefined ? 'text' : 'media',
     text: cleanedText,
+    rawUserText: rawText,
     mentionedSelf,
     mentions,
   };

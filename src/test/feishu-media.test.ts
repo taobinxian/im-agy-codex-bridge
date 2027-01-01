@@ -318,6 +318,8 @@ test('inbound WS events download each type and combine post text with media path
   assert.match(video.text, /^\[飞书视频\] \/.*\.mp4 \(15秒\)$/);
   const audio = await receive(event('om_aud', 'audio', { file_key: 'audio-key', duration: 2000 }));
   assert.match(audio.text, /^\[飞书语音\] \/.*\.ogg \(2秒\)$/);
+  assert.equal(audio.rawUserText, '');
+  assert.deepEqual(audio.rawAudioFiles, [{ filePath: audio.text.slice('[飞书语音] '.length, -' (2秒)'.length), durationText: '2秒' }]);
   const file = await receive(event('om_file', 'file', { file_key: 'file-key', file_name: 'notes.txt' }));
   assert.match(file.text, /^\[飞书文件\] \/.*\.txt \(notes\.txt\)$/);
   const post = await receive(event('om_post', 'post', {
@@ -479,7 +481,9 @@ test('quoted text is bounded, slash commands bypass context and unavailable pare
   assert.equal((await receive(mention('cmd', '/status', 'p'))).text, '/status');
   assert.equal(get.mock.callCount(), 0);
   assert.equal(list.mock.callCount(), 0);
-  assert.equal((await receive(mention('a', '请总结', 'p'))).text, '[引用消息]\n' + '文'.repeat(1500) + '\n\n请总结');
+  const reply = await receive(mention('a', '请总结', 'p'));
+  assert.equal(reply.rawUserText, '请总结');
+  assert.equal(reply.text, '[引用消息]\n' + '文'.repeat(1500) + '\n\n请总结');
   for (const id of ['missing', 'deleted']) assert.equal((await receive(mention(id + '-reply', '问题', id))).text, '问题');
 });
 
